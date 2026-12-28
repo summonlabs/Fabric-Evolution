@@ -151,6 +151,12 @@ NodeClient::NodeClient(EndpointRef endpoint, ServerOptions options)
     : endpoint_(std::move(endpoint)), options_(std::move(options)) {}
 
 Result<Json> NodeClient::call(const std::string& op, Json body) const {
+  bool answered = false;
+  return call(op, std::move(body), answered);
+}
+
+Result<Json> NodeClient::call(const std::string& op, Json body, bool& answered) const {
+  answered = false;
   RpcRequest request;
   request.id = "controller-call";
   request.op = op;
@@ -162,6 +168,7 @@ Result<Json> NodeClient::call(const std::string& op, Json body) const {
                              response.status().message(),
                          response.status().detail());
   }
+  answered = true;
   if (!response.value().status.ok()) {
     return response.value().status;
   }
@@ -211,7 +218,7 @@ std::string EvolutionController::state_path() const {
 }
 
 Status EvolutionController::load_state() {
-  if (!path_exists(state_path())) {
+  if (!path_exists(state_path()) && !path_exists(state_path() + ".prev")) {
     return Status::success();
   }
   auto recovered = read_integrity_file_with_recovery(state_path(), true);
@@ -322,9 +329,21 @@ Status EvolutionController::open() {
   if (!options_.controller_id.is_valid()) {
     return invalid_argument("controller identity must be valid");
   }
+  if (directory_lock_.held()) {
+    return Status::error(ErrorCode::AlreadyExists, "controller has already been opened");
+  }
   const Status directory = ensure_directory(options_.state_directory);
   if (!directory.ok()) {
     return directory;
+  }
+  // Two controllers on one directory would be two decision points for the same
+  // shards, so the directory belongs to this process while it runs.
+  auto lock_file = FileLock::acquire(options_.state_directory + "/controller.lock");
+  if (!lock_file.ok()) {
+    return Status::error(lock_file.status().code(),
+                         "cannot take exclusive ownership of the controller state directory: " +
+                             lock_file.status().message(),
+                         lock_file.status().detail());
   }
   BootCounter boot = BootCounter::from_value(1);
   const std::string identity = options_.state_directory + "/controller-identity.fxi";
@@ -375,7 +394,11 @@ Status EvolutionController::open() {
     // assuming the earlier attempt completed.
     campaign_->state = CampaignState::Planned;
   }
-  return save_state();
+  const Status saved = save_state();
+  if (saved.ok()) {
+    directory_lock_ = lock_file.take();
+  }
+  return saved;
 }
 
 Status EvolutionController::start_admin() {
@@ -549,6 +572,23 @@ Result<Json> EvolutionController::plan_locked(const EvolutionManifest& manifest,
     }
   }
 
+  const auto previous_manifest = manifest_;
+  const auto previous_campaign = campaign_;
+  const auto previous_handoff = handoff_;
+  const auto previous_claim = fenced_predecessor_claim_;
+  const auto previous_source = source_endpoint_;
+  const auto previous_target = target_endpoint_;
+  const auto previous_window = window_start_lsn_;
+  // A new campaign starts without a handoff. What is left of the campaign before
+  // it describes other components.
+  handoff_.reset();
+  fenced_predecessor_claim_.reset();
+  last_source_report_.reset();
+  last_target_report_.reset();
+  predecessor_history_.clear();
+  window_start_lsn_ = LogSequenceNumber::from_value(0);
+  last_deferral_reason_.clear();
+  last_pause_deferral_ms_ = 0;
   manifest_ = sealed;
   CampaignRecord record;
   record.id = sealed.campaign;
@@ -568,6 +608,13 @@ Result<Json> EvolutionController::plan_locked(const EvolutionManifest& manifest,
 
   const Status saved = save_state();
   if (!saved.ok()) {
+    manifest_ = previous_manifest;
+    campaign_ = previous_campaign;
+    handoff_ = previous_handoff;
+    fenced_predecessor_claim_ = previous_claim;
+    source_endpoint_ = previous_source;
+    target_endpoint_ = previous_target;
+    window_start_lsn_ = previous_window;
     return saved;
   }
   explanation.set_outcome(DecisionOutcome::Accepted);
@@ -614,6 +661,7 @@ Status EvolutionController::apply_action(CampaignAction action, Explanation& exp
                          Json::object({{"rule", Json(decision.rule)}}));
   }
 
+  const CampaignRecord before = *campaign_;
   const CampaignState previous = campaign_->state;
   campaign_->state = decision.next_state;
   campaign_->updated_at_ms = clock_->now_ms();
@@ -636,13 +684,14 @@ Status EvolutionController::apply_action(CampaignAction action, Explanation& exp
                     {"to", Json(std::string(::fabric::evolution::to_string(decision.next_state)))},
                     {"action", Json(std::string(::fabric::evolution::to_string(action)))},
                     {"rule", Json(decision.rule)}});
-  const Status logged = epoch_log_.append(event);
-  if (!logged.ok()) {
-    return logged;
+  Status recorded = epoch_log_.append(event);
+  if (recorded.ok()) {
+    recorded = save_state();
   }
-  const Status saved = save_state();
-  if (!saved.ok()) {
-    return saved;
+  if (!recorded.ok()) {
+    // A transition that is not durable did not happen.
+    *campaign_ = before;
+    return recorded;
   }
   explanation.set_outcome(DecisionOutcome::Accepted);
   explanation.set_selected_action(std::string(::fabric::evolution::to_string(action)));
@@ -651,6 +700,25 @@ Status EvolutionController::apply_action(CampaignAction action, Explanation& exp
       "refuse_" + std::string(::fabric::evolution::to_string(action)), decision.rule);
   return Status::success();
 }
+
+namespace {
+
+// The manifest names the component and the shard. An endpoint that is served by
+// anything else is never handed authority or state.
+[[nodiscard]] Status verify_component(const NodeReport& report, const ComponentSpec& spec,
+                                      const ShardId& shard, const char* role) {
+  if (report.component == spec.id && report.shard == shard) {
+    return Status::success();
+  }
+  return Status::error(ErrorCode::Conflict,
+                       std::string(role) + " endpoint is served by a different component or shard",
+                       Json::object({{"expected_component", Json(spec.id.str())},
+                                     {"component", Json(report.component.str())},
+                                     {"expected_shard", Json(shard.str())},
+                                     {"shard", Json(report.shard.str())}}));
+}
+
+}  // namespace
 
 Status EvolutionController::bind_nodes() {
   if (!source_endpoint_.has_value() || !target_endpoint_.has_value()) {
@@ -670,9 +738,87 @@ Status EvolutionController::bind_nodes() {
     return Status::error(target_report.status().code(),
                          "target component is unreachable: " + target_report.status().message());
   }
+  if (manifest_.has_value()) {
+    const Status source_identity =
+        verify_component(source_report.value(), manifest_->source, manifest_->shard, "source");
+    if (!source_identity.ok()) {
+      return source_identity;
+    }
+    const Status target_identity =
+        verify_component(target_report.value(), manifest_->target, manifest_->shard, "target");
+    if (!target_identity.ok()) {
+      return target_identity;
+    }
+  }
   last_source_report_ = source_report.value();
   last_target_report_ = target_report.value();
   return Status::success();
+}
+
+Status EvolutionController::record_event(EpochEventKind kind, EpochNumber epoch, Generation generation,
+                                         Json payload) {
+  EpochEvent event;
+  event.kind = kind;
+  event.shard = manifest_->shard;
+  event.epoch = epoch;
+  event.generation = generation;
+  event.at_ms = clock_->now_ms();
+  event.payload = std::move(payload);
+  return epoch_log_.append(event);
+}
+
+// The lease is on record before its holder can learn about it, so a controller
+// that dies in between never issues the same generation twice. A component that
+// answers with a refusal does not hold a new lease and it is revoked. When no
+// answer arrives the component may hold it, and the slot stays taken.
+Status EvolutionController::deliver_lease(const EndpointRef& endpoint, const AuthorityLease& lease) {
+  const bool renewal = lease.attestation_seq > 1;
+  Status recorded = record_event(renewal ? EpochEventKind::LeaseRenewed : EpochEventKind::LeaseGranted,
+                                 lease.epoch, lease.generation,
+                                 Json::object({{"holder", Json(lease.holder.to_string())},
+                                               {"reason", Json(lease.reason)}}));
+  if (recorded.ok()) {
+    recorded = save_state();
+  }
+  if (!recorded.ok()) {
+    if (!renewal) {
+      (void)authority_.revoke(lease.shard, lease.id, "the grant could not be recorded");
+    }
+    return recorded;
+  }
+  ServerOptions client_options;
+  client_options.io_deadline_ms = options_.io_deadline_ms;
+  NodeClient client(endpoint, client_options);
+  Json body = Json::object();
+  body.set("target", ::fabric::evolution::to_json(lease.holder));
+  body.set("epoch", Json(lease.epoch.value()));
+  body.set("generation", Json(lease.generation.value()));
+  body.set("token", Json(lease.token.to_compact_string()));
+  body.set("mode", Json("mutating"));
+  body.set("ttl_ms", Json(options_.lease_ttl_ms));
+  body.set("handoff", Json(handoff_.has_value() ? handoff_->id.value() : 1));
+  bool answered = false;
+  auto delivered = client.call("node.grant_authority", std::move(body), answered);
+  if (!delivered.ok() && answered && !renewal) {
+    (void)authority_.revoke(lease.shard, lease.id, "the component refused the grant");
+    const Status revoked = record_event(EpochEventKind::LeaseRevoked, lease.epoch, lease.generation,
+                                        Json::object({{"holder", Json(lease.holder.to_string())},
+                                                      {"reason", Json("the component refused the grant")}}));
+    if (revoked.ok()) {
+      (void)save_state();
+    }
+    return delivered.status();
+  }
+  // The component counts the lifetime from the moment the grant arrives. The
+  // registry must not see the lease end before the component does.
+  if (delivered.ok() || !answered) {
+    (void)authority_.renew(lease.shard, lease.id, options_.lease_ttl_ms);
+  }
+  const Status saved = save_state();
+  if (!delivered.ok()) {
+    return delivered.status();
+  }
+  return saved;
 }
 
 Status EvolutionController::ensure_predecessor_authority(Explanation& explanation) {
@@ -709,6 +855,16 @@ Status EvolutionController::ensure_holder_authority(const EndpointRef& endpoint,
       return Status::success();
     }
   }
+  if (handoff_.has_value() && is_forward_phase(handoff_->phase) && handoff_->fence.is_valid() &&
+      handoff_->phase < HandoffPhase::AuthorityTransferred && handoff_->predecessor == source.incarnation) {
+    for (const FenceRecord& fence : view.value().fences) {
+      if (fence.id == handoff_->fence && fence.acknowledged && fence.target == source.incarnation) {
+        // The handoff was rewound for its successor after the predecessor had been
+        // fenced. The predecessor stays a replication source and is not unfenced.
+        return Status::success();
+      }
+    }
+  }
   if (view.value().mutating.has_value()) {
     const AuthorityLease& current = *view.value().mutating;
     if (current.holder == source.incarnation && source.has_authority && source.token == current.token) {
@@ -734,18 +890,7 @@ Status EvolutionController::ensure_holder_authority(const EndpointRef& endpoint,
         if (!renewed.ok()) {
           return renewed.status();
         }
-        Json body = Json::object();
-        body.set("epoch", Json(renewed.value().epoch.value()));
-        body.set("generation", Json(renewed.value().generation.value()));
-        body.set("token", Json(renewed.value().token.to_compact_string()));
-        body.set("mode", Json("mutating"));
-        body.set("ttl_ms", Json(options_.lease_ttl_ms));
-        body.set("handoff", Json(handoff_.has_value() ? handoff_->id.value() : 1));
-        auto delivered = client.call("node.grant_authority", std::move(body));
-        if (!delivered.ok()) {
-          return delivered.status();
-        }
-        return save_state();
+        return deliver_lease(endpoint, renewed.value());
       }
       auto reattested = client.call(
           "node.reattest", Json::object({{"token", Json(current.token.to_compact_string())}}));
@@ -773,29 +918,11 @@ Status EvolutionController::ensure_holder_authority(const EndpointRef& endpoint,
     explanation.add_note("initial authority grant refused: " + lease.status().message());
     return lease.status();
   }
-  Json body = Json::object();
-  body.set("epoch", Json(lease.value().epoch.value()));
-  body.set("generation", Json(lease.value().generation.value()));
-  body.set("token", Json(lease.value().token.to_compact_string()));
-  body.set("mode", Json(std::string("mutating")));
-  body.set("ttl_ms", Json(options_.lease_ttl_ms));
-  body.set("handoff", Json(handoff_.has_value() ? handoff_->id.value() : 1));
-  auto granted = client.call("node.grant_authority", std::move(body));
-  if (!granted.ok()) {
-    (void)authority_.revoke(manifest_->shard, lease.value().id, "grant delivery failed");
-    explanation.add_note("initial authority delivery failed: " + granted.status().message());
-    return granted.status();
+  const Status delivered = deliver_lease(endpoint, lease.value());
+  if (!delivered.ok()) {
+    explanation.add_note("initial authority delivery failed: " + delivered.message());
   }
-  EpochEvent event;
-  event.kind = EpochEventKind::LeaseGranted;
-  event.shard = manifest_->shard;
-  event.epoch = lease.value().epoch;
-  event.generation = lease.value().generation;
-  event.at_ms = clock_->now_ms();
-  event.payload = Json::object({{"holder", Json(lease.value().holder.to_string())},
-                                {"reason", Json(lease.value().reason)}});
-  (void)epoch_log_.append(event);
-  return save_state();
+  return delivered;
 }
 
 Result<Json> EvolutionController::preflight_locked(Explanation& explanation) {
@@ -812,7 +939,11 @@ Result<Json> EvolutionController::preflight_locked(Explanation& explanation) {
   }
 
   const auto fail = [&](const Status& failure) -> Result<Json> {
-    campaign_->state = CampaignState::Failed;
+    Explanation transition_explanation("campaign.fail", "fabric-evolution.campaign.v1");
+    const Status failed = apply_action(CampaignAction::Fail, transition_explanation);
+    if (!failed.ok()) {
+      return failed;
+    }
     campaign_->detail = failure.message();
     (void)save_state();
     explanation.set_outcome(DecisionOutcome::Rejected);
@@ -857,6 +988,19 @@ Result<Json> EvolutionController::preflight_locked(Explanation& explanation) {
     return fail(Status::error(code, negotiated.rationale, negotiated.to_json()));
   }
 
+  // The compatibility evidence covers one exact pair of versions. The successor
+  // checks its own side when it is prepared; the predecessor is checked here.
+  const ProtocolHello& running = source_hello.value();
+  if (running.software != manifest_->source.software || running.protocol != manifest_->source.protocol ||
+      running.schema != manifest_->source.schema) {
+    return fail(Status::error(
+        ErrorCode::CompatibilityInsufficient,
+        "the source component does not run the versions the manifest and its evidence cover",
+        Json::object({{"software", Json(running.software.to_string())},
+                      {"protocol", Json(running.protocol.to_string())},
+                      {"schema", Json(running.schema.value())}})));
+  }
+
   for (const MigrationStepSpec& step : manifest_->migrations) {
     auto resolved = resolve_migration_step(step);
     if (!resolved.ok()) {
@@ -864,6 +1008,10 @@ Result<Json> EvolutionController::preflight_locked(Explanation& explanation) {
     }
   }
 
+  const Status released = release_replaced_holder(explanation);
+  if (!released.ok()) {
+    return fail(released);
+  }
   const Status authority_status = ensure_predecessor_authority(explanation);
   if (!authority_status.ok()) {
     return fail(authority_status);
@@ -892,6 +1040,8 @@ Status EvolutionController::record_phase(HandoffPhase to, std::string note) {
   if (handoff_->phase == to) {
     return Status::success();
   }
+  const HandoffRecord handoff_before = *handoff_;
+  const CampaignRecord campaign_before = *campaign_;
   PhaseTransition transition;
   transition.from = handoff_->phase;
   transition.to = to;
@@ -921,11 +1071,15 @@ Status EvolutionController::record_phase(HandoffPhase to, std::string note) {
                     {"from", Json(std::string(::fabric::evolution::to_string(transition.from)))},
                     {"to", Json(std::string(::fabric::evolution::to_string(to)))},
                     {"note", Json(note)}});
-  const Status logged = epoch_log_.append(event);
-  if (!logged.ok()) {
-    return logged;
+  Status recorded = epoch_log_.append(event);
+  if (recorded.ok()) {
+    recorded = save_state();
   }
-  return save_state();
+  if (!recorded.ok()) {
+    *handoff_ = handoff_before;
+    *campaign_ = campaign_before;
+  }
+  return recorded;
 }
 
 // A handoff is restarted when a participant process is replaced: the old
@@ -952,6 +1106,8 @@ Status EvolutionController::restart_handoff(const IncarnationId& predecessor,
   if (!next_attempt.has_value()) {
     return Status::error(ErrorCode::BoundsExceeded, "handoff attempt counter is exhausted");
   }
+  const HandoffRecord handoff_before = *handoff_;
+  const std::optional<AuthorityClaim> claim_before = fenced_predecessor_claim_;
   PhaseTransition transition;
   transition.from = handoff_->phase;
   transition.to = rewind_to;
@@ -965,6 +1121,9 @@ Status EvolutionController::restart_handoff(const IncarnationId& predecessor,
   if (handoff_->predecessor != predecessor) {
     handoff_->previous_predecessor = handoff_->predecessor;
     predecessor_history_.push_back(handoff_->predecessor);
+    // The claim belonged to the incarnation that is gone. State of the new one
+    // is never bound to it.
+    fenced_predecessor_claim_.reset();
   }
   handoff_->predecessor = predecessor;
   handoff_->successor = successor;
@@ -990,11 +1149,15 @@ Status EvolutionController::restart_handoff(const IncarnationId& predecessor,
                                 {"rewind_to", Json(std::string(::fabric::evolution::to_string(rewind_to)))},
                                 {"predecessor", Json(predecessor.to_string())},
                                 {"successor", Json(successor.to_string())}});
-  const Status logged = epoch_log_.append(event);
-  if (!logged.ok()) {
-    return logged;
+  Status recorded = epoch_log_.append(event);
+  if (recorded.ok()) {
+    recorded = save_state();
   }
-  return save_state();
+  if (!recorded.ok()) {
+    *handoff_ = handoff_before;
+    fenced_predecessor_claim_ = claim_before;
+  }
+  return recorded;
 }
 
 bool EvolutionController::incarnation_provably_replaced(const IncarnationId& recorded,
@@ -1008,19 +1171,20 @@ std::optional<AuthorityClaim> EvolutionController::current_source_claim() const 
   if (!manifest_.has_value()) {
     return std::nullopt;
   }
+  const auto view = authority_.view(manifest_->shard);
+  if (view.ok() && view.value().mutating.has_value() &&
+      (!handoff_.has_value() || view.value().mutating->holder == handoff_->predecessor)) {
+    return claim_of(*view.value().mutating);
+  }
   if (fenced_predecessor_claim_.has_value() &&
       fenced_predecessor_claim_->shard == manifest_->shard) {
     return fenced_predecessor_claim_;
   }
-  const auto view = authority_.view(manifest_->shard);
-  if (view.ok() && view.value().mutating.has_value()) {
-    return claim_of(*view.value().mutating);
-  }
   return std::nullopt;
 }
 
-Status EvolutionController::reconcile_incarnations(Explanation& explanation) {
-  if (!manifest_.has_value() || !handoff_.has_value()) {
+Status EvolutionController::release_replaced_holder(Explanation& explanation) {
+  if (!manifest_.has_value()) {
     return Status::success();
   }
   const auto view = authority_.view(manifest_->shard);
@@ -1073,6 +1237,17 @@ Status EvolutionController::reconcile_incarnations(Explanation& explanation) {
     }
   }
 
+  return Status::success();
+}
+
+Status EvolutionController::reconcile_incarnations(Explanation& explanation) {
+  const Status released = release_replaced_holder(explanation);
+  if (!released.ok()) {
+    return released;
+  }
+  if (!manifest_.has_value() || !handoff_.has_value()) {
+    return Status::success();
+  }
   if (last_source_report_.has_value() &&
       handoff_->predecessor.component() == last_source_report_->component &&
       incarnation_provably_replaced(handoff_->predecessor, last_source_report_->incarnation)) {
@@ -1156,14 +1331,13 @@ Result<Json> EvolutionController::advance_prepared(Explanation& explanation) {
   return completed(record_phase(HandoffPhase::Prepared, "predecessor and successor prepared"));
 }
 
-Result<Json> EvolutionController::advance_snapshot(Explanation& explanation) {
+// Preparation is idempotent. Re-issuing it makes a phase safe to replay, lets a
+// successor that restarted mid-handoff rejoin with a fresh binding, and follows
+// the predecessor when its lease had to be granted again.
+Status EvolutionController::prepare_successor(Explanation& explanation) {
   ServerOptions client_options;
   client_options.io_deadline_ms = options_.io_deadline_ms;
-  NodeClient source(*source_endpoint_, client_options);
   NodeClient target(*target_endpoint_, client_options);
-
-  // Preparation is idempotent. Re-issuing it makes the phase safe to replay and
-  // lets a successor that restarted mid-handoff rejoin with a fresh binding.
   const auto source_claim = current_source_claim();
   if (!source_claim.has_value()) {
     return Status::error(ErrorCode::NotAuthoritative, "no source authority claim is recorded");
@@ -1181,6 +1355,19 @@ Result<Json> EvolutionController::advance_snapshot(Explanation& explanation) {
   if (!prepared.ok()) {
     explanation.add_note("successor preparation was refused: " + prepared.status().message());
     return prepared.status();
+  }
+  return Status::success();
+}
+
+Result<Json> EvolutionController::advance_snapshot(Explanation& explanation) {
+  ServerOptions client_options;
+  client_options.io_deadline_ms = options_.io_deadline_ms;
+  NodeClient source(*source_endpoint_, client_options);
+  NodeClient target(*target_endpoint_, client_options);
+
+  const Status prepared = prepare_successor(explanation);
+  if (!prepared.ok()) {
+    return prepared;
   }
 
   auto snapshot = source.call("node.snapshot", Json::object({{"handoff", Json(handoff_->id.value())}}));
@@ -1228,7 +1415,32 @@ Result<Json> EvolutionController::advance_catch_up(Explanation& explanation) {
 
   std::size_t rounds = 0;
   std::size_t snapshot_refreshes = 0;
-  std::uint64_t target_lsn = handoff_->target_lsn.value();
+  // The components know where they are. The recorded position can lag behind when
+  // the reply to an applied batch was lost.
+  const auto source_position = source.report();
+  if (!source_position.ok()) {
+    return source_position.status();
+  }
+  const auto target_position = target.report();
+  if (!target_position.ok()) {
+    return target_position.status();
+  }
+  std::uint64_t target_lsn = target_position.value().lsn.value();
+  if (target_position.value().schema != manifest_->source.schema &&
+      source_position.value().lsn > target_position.value().lsn) {
+    // The successor has been migrated already. Records in the source schema can
+    // only be added to a fresh copy of the source state.
+    auto refreshed = advance_snapshot(explanation);
+    if (!refreshed.ok()) {
+      return refreshed.status();
+    }
+    target_lsn = handoff_->target_lsn.value();
+  } else {
+    const Status prepared = prepare_successor(explanation);
+    if (!prepared.ok()) {
+      return prepared;
+    }
+  }
   while (rounds < options_.max_catch_up_rounds) {
     ++rounds;
     Json read_body = Json::object();
@@ -1303,31 +1515,50 @@ Result<Json> EvolutionController::advance_catch_up(Explanation& explanation) {
   }
   handoff_->target_lsn = source_report.value().lsn;
 
+  const std::vector<MigrationStepSpec> path =
+      manifest_->migration_path(manifest_->source.schema, manifest_->target.schema);
+  const bool crossed_before = campaign_->irreversible_boundary_crossed;
+  const std::vector<MigrationStepId> boundaries_before = campaign_->crossed_boundaries;
+  if (!crossed_before &&
+      manifest_->crosses_irreversible_boundary(manifest_->source.schema, manifest_->target.schema)) {
+    // On record before the successor migrates: if the reply is lost or this
+    // process dies, an abort must not take the crossing back.
+    campaign_->irreversible_boundary_crossed = true;
+    for (const MigrationStepSpec& step : path) {
+      if (step.irreversible_boundary) {
+        campaign_->crossed_boundaries.push_back(step.id);
+      }
+    }
+    const Status recorded = save_state();
+    if (!recorded.ok()) {
+      campaign_->irreversible_boundary_crossed = false;
+      campaign_->crossed_boundaries = boundaries_before;
+      return recorded;
+    }
+  }
   if (target_report.value().schema != manifest_->target.schema) {
     Json steps = Json::array();
-    for (const MigrationStepSpec& step : manifest_->migrations) {
+    for (const MigrationStepSpec& step : path) {
       steps.push_back(::fabric::evolution::to_json(step));
     }
     Json migrate_body = Json::object();
     migrate_body.set("handoff", Json(handoff_->id.value()));
     migrate_body.set("steps", std::move(steps));
-    auto migrated = target.call("node.migrate", std::move(migrate_body));
+    bool answered = false;
+    auto migrated = target.call("node.migrate", std::move(migrate_body), answered);
     if (!migrated.ok()) {
+      if (answered && campaign_->irreversible_boundary_crossed != crossed_before) {
+        // The component refused and kept its state, so nothing was crossed.
+        campaign_->irreversible_boundary_crossed = crossed_before;
+        campaign_->crossed_boundaries = boundaries_before;
+        (void)save_state();
+      }
       explanation.add_note("state migration on the successor was refused: " +
                            migrated.status().message());
       return migrated.status();
     }
     const auto crossed = json_bool_or(migrated.value(), "crossed_irreversible_boundary", false);
     if (crossed) {
-      campaign_->irreversible_boundary_crossed = true;
-      for (const MigrationStepSpec& step : manifest_->migrations) {
-        if (step.irreversible_boundary) {
-          if (std::find(campaign_->crossed_boundaries.begin(), campaign_->crossed_boundaries.end(),
-                        step.id) == campaign_->crossed_boundaries.end()) {
-            campaign_->crossed_boundaries.push_back(step.id);
-          }
-        }
-      }
       EpochEvent event;
       event.kind = EpochEventKind::MigrationApplied;
       event.shard = manifest_->shard;
@@ -1369,6 +1600,36 @@ Result<Json> EvolutionController::advance_readiness(Explanation& explanation) {
   return completed(record_phase(HandoffPhase::ReadinessVerified, "successor reported ready"));
 }
 
+// A component that reports itself fenced or retired has acknowledged every fence
+// that was outstanding for this incarnation.
+Status EvolutionController::acknowledge_reported_fence(const NodeReport& report) {
+  const auto view = authority_.view(manifest_->shard);
+  if (!view.ok()) {
+    return view.status();
+  }
+  for (const FenceRecord& fence : view.value().fences) {
+    if (fence.acknowledged || fence.target != report.incarnation) {
+      continue;
+    }
+    const Status acknowledged =
+        authority_.acknowledge_fence(manifest_->shard, report.incarnation, fence.id);
+    if (!acknowledged.ok()) {
+      return acknowledged;
+    }
+    if (handoff_.has_value() && handoff_->predecessor == report.incarnation) {
+      handoff_->fence = fence.id;
+    }
+    const Status logged = record_event(EpochEventKind::FenceAcknowledged, fence.epoch, fence.generation,
+                                       Json::object({{"fence_id", Json(fence.id.value())},
+                                                     {"holder", Json(report.incarnation.to_string())},
+                                                     {"source", Json("component report")}}));
+    if (!logged.ok()) {
+      return logged;
+    }
+  }
+  return Status::success();
+}
+
 Result<Json> EvolutionController::advance_fence(Explanation& explanation) {
   ServerOptions client_options;
   client_options.io_deadline_ms = options_.io_deadline_ms;
@@ -1384,30 +1645,18 @@ Result<Json> EvolutionController::advance_fence(Explanation& explanation) {
     // The predecessor reports that it is already fenced. That report is itself the
     // acknowledgement of any fence still outstanding in the registry; recording it
     // is what releases the mutation slot for the successor.
-    for (const FenceRecord& fence : view.value().fences) {
-      if (!fence.acknowledged && fence.target == handoff_->predecessor) {
-        const Status acknowledged =
-            authority_.acknowledge_fence(manifest_->shard, handoff_->predecessor, fence.id);
-        if (!acknowledged.ok()) {
-          return acknowledged;
-        }
-        EpochEvent event;
-        event.kind = EpochEventKind::FenceAcknowledged;
-        event.shard = manifest_->shard;
-        event.epoch = fence.epoch;
-        event.generation = fence.generation;
-        event.at_ms = clock_->now_ms();
-        event.payload = Json::object({{"fence_id", Json(fence.id.value())},
-                                      {"holder", Json(handoff_->predecessor.to_string())},
-                                      {"source", Json("component report")}});
-        const Status logged = epoch_log_.append(event);
-        if (!logged.ok()) {
-          return logged;
-        }
-      }
+    const Status acknowledged = acknowledge_reported_fence(*last_source_report_);
+    if (!acknowledged.ok()) {
+      return acknowledged;
     }
     return completed(record_phase(HandoffPhase::PredecessorFenced,
                                   "predecessor reports it is already fenced"));
+  }
+  if (view.value().slot_holder.has_value() &&
+      view.value().slot_holder->holder == handoff_->predecessor) {
+    // These are the credentials the fence takes away, and the ones that have to
+    // be refused before the handoff is declared safe.
+    fenced_predecessor_claim_ = claim_of(*view.value().slot_holder);
   }
   std::optional<FenceRecord> outstanding;
   for (auto it = view.value().fences.rbegin(); it != view.value().fences.rend(); ++it) {
@@ -1440,12 +1689,21 @@ Result<Json> EvolutionController::advance_fence(Explanation& explanation) {
     if (!outstanding.has_value()) {
       return Status::error(ErrorCode::Internal, "fence was requested but no outstanding fence exists");
     }
+    const Status logged = record_event(EpochEventKind::FenceRequested, outstanding->epoch,
+                                       outstanding->generation,
+                                       Json::object({{"fence_id", Json(outstanding->id.value())},
+                                                     {"holder", Json(handoff_->predecessor.to_string())}}));
+    if (!logged.ok()) {
+      return logged;
+    }
   }
 
   Json body = Json::object();
   body.set("handoff", Json(handoff_->id.value()));
   body.set("fence_id", Json(outstanding->id.value()));
   body.set("target", ::fabric::evolution::to_json(handoff_->predecessor));
+  body.set("epoch", Json(outstanding->epoch.value()));
+  body.set("generation", Json(outstanding->generation.value()));
   auto acknowledged = source.call("node.fence", std::move(body));
   if (!acknowledged.ok()) {
     // The fence stays outstanding: authority is not transferred while the
@@ -1492,15 +1750,29 @@ Result<Json> EvolutionController::advance_transfer(Explanation& explanation) {
   if (!source_report.ok()) {
     return source_report.status();
   }
-  std::size_t rounds = 0;
-  while (rounds < options_.max_catch_up_rounds) {
-    ++rounds;
+  bool caught_up = false;
+  bool needs_snapshot = false;
+  bool prepared = false;
+  for (std::size_t rounds = 0; rounds < options_.max_catch_up_rounds; ++rounds) {
     auto target_report = target.report();
     if (!target_report.ok()) {
       return target_report.status();
     }
     if (target_report.value().lsn >= source_report.value().lsn) {
+      caught_up = true;
       break;
+    }
+    if (target_report.value().schema != manifest_->source.schema) {
+      // The predecessor kept writing after the successor had been migrated.
+      needs_snapshot = true;
+      break;
+    }
+    if (!prepared) {
+      const Status binding = prepare_successor(explanation);
+      if (!binding.ok()) {
+        return binding;
+      }
+      prepared = true;
     }
     Json read_body = Json::object();
     read_body.set("from_lsn", Json(target_report.value().lsn.value()));
@@ -1508,6 +1780,10 @@ Result<Json> EvolutionController::advance_transfer(Explanation& explanation) {
     auto records = source.call("node.read_since", std::move(read_body));
     if (!records.ok()) {
       return records.status();
+    }
+    if (json_bool_or(records.value(), "truncated", false)) {
+      needs_snapshot = true;
+      break;
     }
     const Json* entries = records.value().find("records");
     if (entries == nullptr || !entries->is_array() || entries->size() == 0) {
@@ -1527,6 +1803,18 @@ Result<Json> EvolutionController::advance_transfer(Explanation& explanation) {
       return applied.status();
     }
   }
+  if (needs_snapshot) {
+    // The predecessor is fenced and its state is final, so a fresh snapshot of it
+    // carries everything it ever acknowledged.
+    explanation.add_note("the successor is missing records that only a fresh snapshot can carry");
+    return completed(restart_handoff(handoff_->predecessor, handoff_->successor, HandoffPhase::Prepared,
+                                     "the predecessor accepted writes after the successor was migrated"));
+  }
+  if (!caught_up) {
+    return Status::error(ErrorCode::NotReady,
+                         "successor has not reached the final log position of the fenced predecessor",
+                         Json::object({{"predecessor_lsn", Json(source_report.value().lsn.value())}}));
+  }
   handoff_->target_lsn = source_report.value().lsn;
   last_source_report_ = source_report.value();
 
@@ -1544,36 +1832,15 @@ Result<Json> EvolutionController::advance_transfer(Explanation& explanation) {
     return lease.status();
   }
 
-  Json body = Json::object();
-  body.set("handoff", Json(handoff_->id.value()));
-  body.set("epoch", Json(lease.value().epoch.value()));
-  body.set("generation", Json(lease.value().generation.value()));
-  body.set("token", Json(lease.value().token.to_compact_string()));
-  body.set("mode", Json("mutating"));
-  body.set("ttl_ms", Json(options_.lease_ttl_ms));
-  auto granted = target.call("node.grant_authority", std::move(body));
-  if (!granted.ok()) {
-    (void)authority_.revoke(manifest_->shard, lease.value().id, "grant delivery failed");
-    explanation.add_note("successor did not accept authority: " + granted.status().message());
-    (void)save_state();
-    return granted.status();
+  const Status delivered = deliver_lease(*target_endpoint_, lease.value());
+  if (!delivered.ok()) {
+    explanation.add_note("successor did not accept authority: " + delivered.message());
+    return delivered;
   }
   handoff_->token = lease.value().token;
   handoff_->epoch = lease.value().epoch;
   handoff_->generation = lease.value().generation;
 
-  EpochEvent event;
-  event.kind = EpochEventKind::LeaseGranted;
-  event.shard = manifest_->shard;
-  event.epoch = lease.value().epoch;
-  event.generation = lease.value().generation;
-  event.at_ms = clock_->now_ms();
-  event.payload = Json::object({{"holder", Json(lease.value().holder.to_string())},
-                                {"reason", Json(lease.value().reason)}});
-  const Status logged = epoch_log_.append(event);
-  if (!logged.ok()) {
-    return logged;
-  }
   return completed(record_phase(HandoffPhase::AuthorityTransferred,
                                 "mutating authority granted to the successor"));
 }
@@ -1621,6 +1888,15 @@ Result<Json> EvolutionController::advance_verify(Explanation& explanation) {
           ErrorCode::AuthorityConflict,
           "the fenced predecessor accepted a mutating write; refusing to declare the handoff safe",
           Json::object({{"predecessor", Json(handoff_->predecessor.to_string())}}));
+    }
+    const ErrorCode refusal = stale_write.status().code();
+    if (refusal != ErrorCode::NotAuthoritative && refusal != ErrorCode::StaleAuthority &&
+        refusal != ErrorCode::StaleIncarnation && refusal != ErrorCode::StaleGeneration &&
+        refusal != ErrorCode::StaleEpoch) {
+      // No answer, or an answer about something else, proves nothing.
+      return Status::error(ErrorCode::NotReady,
+                           "the predecessor did not prove that it refuses its former authority: " +
+                               stale_write.status().message());
     }
     explanation.add_note("fenced predecessor refused a stale write with code " +
                          std::string(::fabric::evolution::to_string(stale_write.status().code())));
@@ -1678,6 +1954,11 @@ Result<Json> EvolutionController::advance_locked(Explanation& explanation) {
   if (is_terminal_state(campaign_->state)) {
     return status_json_locked();
   }
+  if (campaign_->state == CampaignState::Aborting) {
+    explanation.set_outcome(DecisionOutcome::Deferred);
+    return Status::error(ErrorCode::NotReady,
+                         "the campaign is rolling back; abort finishes the rollback");
+  }
   if (!handoff_.has_value()) {
     // advance performs exactly one phase: creating the handoff is not a phase, so
     // the NotStarted phase still runs below in this same call.
@@ -1709,7 +1990,7 @@ Result<Json> EvolutionController::advance_locked(Explanation& explanation) {
       explanation.add_note("incumbent authority could not be renewed: " + renewed.message());
       return renewed;
     }
-  } else if (handoff_->phase >= HandoffPhase::AuthorityTransferred) {
+  } else if (is_forward_phase(handoff_->phase) && handoff_->phase >= HandoffPhase::AuthorityTransferred) {
     const Status renewed = ensure_successor_authority(explanation);
     if (!renewed.ok()) {
       explanation.set_outcome(DecisionOutcome::Deferred);
@@ -1719,9 +2000,15 @@ Result<Json> EvolutionController::advance_locked(Explanation& explanation) {
   }
 
   const WindowStatus window = window_status_locked();
-  if (window.exhausted) {
+  // While authority is moving, and once a campaign can only go forward, stopping
+  // would leave the shard without an owner or the campaign without an end. The
+  // window then stops the campaign at the next boundary that allows a pause.
+  if (window.exhausted && campaign_->state == CampaignState::Running &&
+      !is_authority_transition_window(handoff_->phase)) {
     const Status paused = apply_action(CampaignAction::Pause, explanation);
-    (void)paused;
+    if (!paused.ok()) {
+      return paused;
+    }
     explanation.set_outcome(DecisionOutcome::Deferred);
     explanation.add_note(window.reason);
     return Status::error(ErrorCode::NotReady, window.reason,
@@ -1803,13 +2090,30 @@ Status EvolutionController::begin_handoff_locked(Explanation& explanation) {
   if (handoff_.has_value()) {
     return Status::success();
   }
-  const Status transition = apply_action(CampaignAction::Start, explanation);
-  if (!transition.ok()) {
-    return transition;
+  // The campaign only starts once both components answer and the predecessor
+  // holds authority. A start that fails before that can simply be repeated.
+  const bool started = campaign_->state == CampaignState::Running;
+  if (!started && campaign_->state != CampaignState::Preflighting &&
+      campaign_->state != CampaignState::Paused) {
+    return apply_action(CampaignAction::Start, explanation);
   }
   const Status bound = bind_nodes();
   if (!bound.ok()) {
     return bound;
+  }
+  const Status released = release_replaced_holder(explanation);
+  if (!released.ok()) {
+    return released;
+  }
+  const Status authority_status = ensure_predecessor_authority(explanation);
+  if (!authority_status.ok()) {
+    return authority_status;
+  }
+  if (!started) {
+    const Status transition = apply_action(CampaignAction::Start, explanation);
+    if (!transition.ok()) {
+      return transition;
+    }
   }
   {
     HandoffRecord record;
@@ -1830,10 +2134,6 @@ Status EvolutionController::begin_handoff_locked(Explanation& explanation) {
     record.updated_at_ms = record.started_at_ms;
     handoff_ = record;
     campaign_->handoff = record.id;
-  }
-  const Status authority_status = ensure_predecessor_authority(explanation);
-  if (!authority_status.ok()) {
-    return authority_status;
   }
   const auto view = authority_.view(manifest_->shard);
   if (view.ok() && view.value().mutating.has_value()) {
@@ -1865,6 +2165,12 @@ Result<Json> EvolutionController::start_locked(Explanation& explanation) {
   explanation = Explanation("campaign.start", "fabric-evolution.handoff.v1");
   explanation.set_decided_at(clock_->now_ms());
   explanation.set_authority(decision_authority());
+  if (campaign_.has_value() && handoff_.has_value() && campaign_->state == CampaignState::Paused) {
+    const Status continued = apply_action(CampaignAction::Start, explanation);
+    if (!continued.ok()) {
+      return continued;
+    }
+  }
   const Status begun = begin_handoff_locked(explanation);
   if (!begun.ok()) {
     return begun;
@@ -1894,6 +2200,121 @@ Result<Json> EvolutionController::resume_locked(Explanation& explanation) {
   return run_to_completion_locked(explanation);
 }
 
+// The successor goes first: a lease whose delivery was never confirmed may be in
+// its hands, and the predecessor only regains authority once that is settled.
+Status EvolutionController::roll_back(Explanation& explanation) {
+  ServerOptions client_options;
+  client_options.io_deadline_ms = options_.io_deadline_ms;
+  NodeClient source(*source_endpoint_, client_options);
+  NodeClient target(*target_endpoint_, client_options);
+
+  auto target_report = target.report();
+  Status retired = target_report.ok()
+                       ? verify_component(target_report.value(), manifest_->target, manifest_->shard, "target")
+                       : target_report.status();
+  if (retired.ok()) {
+    last_target_report_ = target_report.value();
+    retired = target.call("node.retire", Json::object({{"handoff", Json(handoff_->id.value())}})).status();
+  }
+  if (!retired.ok()) {
+    explanation.add_note("successor retirement failed: " + retired.message());
+  }
+  auto view = authority_.view(manifest_->shard);
+  if (!view.ok()) {
+    return view.status();
+  }
+  if (view.value().slot_holder.has_value() &&
+      view.value().slot_holder->holder.component() == manifest_->target.id) {
+    if (!retired.ok()) {
+      return Status::error(ErrorCode::NotReady,
+                           "the successor may hold authority and has not been retired");
+    }
+    const AuthorityLease held = *view.value().slot_holder;
+    const Status revoked = authority_.revoke(manifest_->shard, held.id, "the successor was retired");
+    if (!revoked.ok()) {
+      return revoked;
+    }
+    const Status logged = record_event(EpochEventKind::LeaseRevoked, held.epoch, held.generation,
+                                       Json::object({{"holder", Json(held.holder.to_string())},
+                                                     {"reason", Json("the successor was retired")}}));
+    if (!logged.ok()) {
+      return logged;
+    }
+  }
+
+  auto source_report = source.report();
+  Status reachable = source_report.ok()
+                         ? verify_component(source_report.value(), manifest_->source, manifest_->shard, "source")
+                         : source_report.status();
+  if (!reachable.ok()) {
+    explanation.add_note("predecessor is unreachable during rollback: " + reachable.message());
+    if (view.value().mutating.has_value() &&
+        view.value().mutating->holder.component() == manifest_->source.id) {
+      return Status::success();  // authority never left it
+    }
+    return Status::error(ErrorCode::NotReady,
+                         "authority cannot be restored while the predecessor is unreachable");
+  }
+  last_source_report_ = source_report.value();
+  const Status released = release_replaced_holder(explanation);
+  if (!released.ok()) {
+    return released;
+  }
+  view = authority_.view(manifest_->shard);
+  if (!view.ok()) {
+    return view.status();
+  }
+  const IncarnationId& predecessor = last_source_report_->incarnation;
+  if (view.value().mutating.has_value() && view.value().mutating->holder == predecessor &&
+      last_source_report_->has_authority && last_source_report_->token == view.value().mutating->token) {
+    return Status::success();
+  }
+  // A fence that was issued is completed first. Only then can the predecessor be
+  // given a new generation.
+  for (const FenceRecord& fence : view.value().fences) {
+    if (fence.acknowledged || fence.target != predecessor) {
+      continue;
+    }
+    Json body = Json::object();
+    body.set("handoff", Json(handoff_->id.value()));
+    body.set("fence_id", Json(fence.id.value()));
+    body.set("target", ::fabric::evolution::to_json(fence.target));
+    body.set("epoch", Json(fence.epoch.value()));
+    body.set("generation", Json(fence.generation.value()));
+    auto fenced = source.call("node.fence", std::move(body));
+    if (!fenced.ok()) {
+      return fenced.status();
+    }
+    const Status acknowledged = authority_.acknowledge_fence(manifest_->shard, fence.target, fence.id);
+    if (!acknowledged.ok()) {
+      return acknowledged;
+    }
+    const Status logged = record_event(EpochEventKind::FenceAcknowledged, fence.epoch, fence.generation,
+                                       Json::object({{"fence_id", Json(fence.id.value())},
+                                                     {"holder", Json(fence.target.to_string())}}));
+    if (!logged.ok()) {
+      return logged;
+    }
+  }
+  GrantRequest request;
+  request.shard = manifest_->shard;
+  request.holder = predecessor;
+  request.mode = AuthorityMode::Mutating;
+  request.ttl_ms = options_.lease_ttl_ms;
+  request.campaign = manifest_->campaign;
+  request.reason = "authority restored to the predecessor after a reversible abort";
+  auto lease = authority_.grant(request);
+  if (!lease.ok()) {
+    explanation.add_note("could not restore predecessor authority: " + lease.status().message());
+    return lease.status();
+  }
+  const Status delivered = deliver_lease(*source_endpoint_, lease.value());
+  if (!delivered.ok()) {
+    explanation.add_note("could not restore predecessor authority: " + delivered.message());
+  }
+  return delivered;
+}
+
 Result<Json> EvolutionController::abort_locked(Explanation& explanation) {
   explanation = Explanation("campaign.abort", "fabric-evolution.campaign.v1");
   explanation.set_decided_at(clock_->now_ms());
@@ -1914,59 +2335,21 @@ Result<Json> EvolutionController::abort_locked(Explanation& explanation) {
   }
   // Rollback: the predecessor keeps (or regains) authority and the successor is
   // retired. This is only reachable while no irreversible boundary was crossed.
-  ServerOptions client_options;
-  client_options.io_deadline_ms = options_.io_deadline_ms;
-  if (source_endpoint_.has_value() && handoff_.has_value()) {
-    NodeClient source(*source_endpoint_, client_options);
-    auto source_report = source.report();
-    if (source_report.ok()) {
-      const auto view = authority_.view(manifest_->shard);
-      const bool predecessor_authoritative =
-          view.ok() && view.value().mutating.has_value() &&
-          view.value().mutating->holder == source_report.value().incarnation;
-      if (!predecessor_authoritative) {
-        GrantRequest request;
-        request.shard = manifest_->shard;
-        request.holder = source_report.value().incarnation;
-        request.mode = AuthorityMode::Mutating;
-        request.ttl_ms = options_.lease_ttl_ms;
-        request.campaign = manifest_->campaign;
-        request.reason = "authority restored to the predecessor after a reversible abort";
-        auto lease = authority_.grant(request);
-        if (lease.ok()) {
-          Json body = Json::object();
-          body.set("handoff", Json(handoff_->id.value()));
-          body.set("epoch", Json(lease.value().epoch.value()));
-          body.set("generation", Json(lease.value().generation.value()));
-          body.set("token", Json(lease.value().token.to_compact_string()));
-          body.set("mode", Json("mutating"));
-          body.set("ttl_ms", Json(options_.lease_ttl_ms));
-          auto granted = source.call("node.grant_authority", std::move(body));
-          if (!granted.ok()) {
-            explanation.add_note("could not restore predecessor authority: " +
-                                 granted.status().message());
-          }
-        } else {
-          explanation.add_note("could not restore predecessor authority: " + lease.status().message());
-        }
-      }
-    } else {
-      explanation.add_note("predecessor is unreachable during rollback: " +
-                           source_report.status().message());
-    }
-  }
-  if (target_endpoint_.has_value() && handoff_.has_value()) {
-    NodeClient target(*target_endpoint_, client_options);
-    auto retired = target.call("node.retire",
-                               Json::object({{"handoff", Json(handoff_->id.value())}}));
-    if (!retired.ok()) {
-      explanation.add_note("successor retirement failed: " + retired.status().message());
-    }
-  }
   if (handoff_.has_value()) {
-    handoff_->phase = HandoffPhase::Aborted;
-    handoff_->updated_at_ms = clock_->now_ms();
+    const Status rolled_back = roll_back(explanation);
+    if (!rolled_back.ok()) {
+      last_deferral_reason_ = "the rollback is not complete: " + rolled_back.message();
+      handoff_->last_error = last_deferral_reason_;
+      (void)save_state();
+      explanation.set_outcome(DecisionOutcome::Deferred);
+      explanation.add_note(last_deferral_reason_);
+      return Status::error(ErrorCode::NotReady, last_deferral_reason_);
+    }
     handoff_->last_error = "campaign aborted before authority moved";
+    const Status phased = record_phase(HandoffPhase::Aborted, "campaign aborted before authority moved");
+    if (!phased.ok()) {
+      return phased;
+    }
   }
   const Status confirmed = apply_action(CampaignAction::ConfirmAbort, explanation);
   if (!confirmed.ok()) {
@@ -2009,13 +2392,17 @@ Result<Json> EvolutionController::reconcile_locked(Explanation& explanation) {
   }
   // A predecessor that has already been fenced must never be re-granted
   // authority: reconciliation restores authority only before the fence.
-  if (!handoff_.has_value() || handoff_->phase < HandoffPhase::PredecessorFenced) {
+  // After an abort the predecessor is the owner again, and the successor of the
+  // aborted handoff never becomes one.
+  if (!handoff_.has_value() || !is_forward_phase(handoff_->phase) ||
+      handoff_->phase < HandoffPhase::PredecessorFenced) {
     const Status authority_status = ensure_predecessor_authority(explanation);
     if (!authority_status.ok()) {
       explanation.add_note("authority reconciliation: " + authority_status.message());
     }
   }
-  if (handoff_.has_value() && handoff_->phase >= HandoffPhase::AuthorityTransferred) {
+  if (handoff_.has_value() && is_forward_phase(handoff_->phase) &&
+      handoff_->phase >= HandoffPhase::AuthorityTransferred) {
     const Status successor_status = ensure_successor_authority(explanation);
     if (!successor_status.ok()) {
       explanation.add_note("successor authority reconciliation: " + successor_status.message());
@@ -2046,7 +2433,13 @@ Result<Json> EvolutionController::reconcile_locked(Explanation& explanation) {
 
   if (last_source_report_->lifecycle == NodeLifecycle::Fenced ||
       last_source_report_->lifecycle == NodeLifecycle::Retired) {
-    if (handoff_->phase == HandoffPhase::ReadinessVerified) {
+    const Status acknowledged = acknowledge_reported_fence(*last_source_report_);
+    if (!acknowledged.ok()) {
+      return acknowledged;
+    }
+    const auto settled = authority_.view(manifest_->shard);
+    if (handoff_->phase == HandoffPhase::ReadinessVerified && settled.ok() &&
+        settled.value().mutation_slot_free()) {
       const Status phased = record_phase(
           HandoffPhase::PredecessorFenced,
           "reconciled: the predecessor reports it is already fenced");

@@ -22,6 +22,33 @@ constexpr std::size_t kMaxMigrationSteps = 128;
   return out;
 }
 
+// A declaration of the wrong type is malformed. Reading it as absent would admit
+// a manifest that says something else than its author wrote.
+[[nodiscard]] Status declared_bool(const Json& value, const char* key, bool& out) {
+  const Json* declared = value.find(key);
+  if (declared == nullptr || declared->is_null()) {
+    return Status::success();
+  }
+  const auto parsed = declared->try_bool();
+  if (!parsed.has_value()) {
+    return malformed(std::string(key) + " must be true or false");
+  }
+  out = *parsed;
+  return Status::success();
+}
+
+[[nodiscard]] Status declared_string(const Json& value, const char* key, std::optional<std::string>& out) {
+  const Json* declared = value.find(key);
+  if (declared == nullptr || declared->is_null()) {
+    return Status::success();
+  }
+  if (declared->try_string() == nullptr) {
+    return malformed(std::string(key) + " must be a string");
+  }
+  out = *declared->try_string();
+  return Status::success();
+}
+
 [[nodiscard]] Result<FeatureSet> features_from(const Json& value, const char* field) {
   FeatureSet set;
   if (value.is_null()) {
@@ -236,6 +263,12 @@ Status EvolutionManifest::validate() const {
                            "migration step " + step.id.str() +
                                " is declared both irreversible and reversible");
     }
+    if (step.reversible && (step.function == "remove_field" || step.function == "lowercase_field")) {
+      return Status::error(ErrorCode::Malformed,
+                           "migration step " + step.id.str() + " is declared reversible but " +
+                               step.function + " has no inverse",
+                           Json::object({{"step", Json(step.id.str())}}));
+    }
     if (!step.deterministic) {
       return Status::error(ErrorCode::Malformed,
                            "migration step " + step.id.str() + " is not deterministic",
@@ -258,6 +291,12 @@ Status EvolutionManifest::validate() const {
           ErrorCode::MigrationFailure,
           "manifest does not declare a contiguous migration path from source to target schema",
           Json::object({{"from", Json(source.schema.value())}, {"to", Json(target.schema.value())}}));
+    }
+    if (path.size() != migrations.size()) {
+      return Status::error(ErrorCode::MigrationFailure,
+                           "manifest declares migration steps outside the path from source to target schema",
+                           Json::object({{"declared", Json(static_cast<std::uint64_t>(migrations.size()))},
+                                         {"on_path", Json(static_cast<std::uint64_t>(path.size()))}}));
     }
   } else if (!migrations.empty()) {
     return Status::error(ErrorCode::Malformed,
@@ -371,8 +410,7 @@ Status EvolutionManifest::validate() const {
   if (window.min_participants == 0) {
     return invalid_argument("manifest mixed-version window must require at least one participant");
   }
-  if (compatibility.verdict == CompatibilityVerdict::Supported && !compatibility.rollback_permitted &&
-      rollback.kind == RollbackKind::RollbackToPredecessor) {
+  if (!compatibility.rollback_permitted && rollback.kind == RollbackKind::RollbackToPredecessor) {
     return Status::error(ErrorCode::CompatibilityInsufficient,
                          "compatibility registry does not permit rollback for this version pair");
   }
@@ -579,11 +617,22 @@ Result<MigrationStepSpec> migration_step_from_json(const Json& value) {
     }
     step.parameters = *parameters;
   }
-  step.deterministic = json_bool_or(value, "deterministic", true);
-  step.reversible = json_bool_or(value, "reversible", true);
-  step.irreversible_boundary = json_bool_or(value, "irreversible_boundary", false);
+  step.deterministic = true;
+  step.reversible = true;
+  step.irreversible_boundary = false;
+  for (const Status& read : {declared_bool(value, "deterministic", step.deterministic),
+                             declared_bool(value, "reversible", step.reversible),
+                             declared_bool(value, "irreversible_boundary", step.irreversible_boundary)}) {
+    if (!read.ok()) {
+      return read;
+    }
+  }
   step.description = json_string_or(value, "description", "");
-  const auto evidence = json_string(value, "evidence_digest");
+  std::optional<std::string> evidence;
+  const Status evidence_read = declared_string(value, "evidence_digest", evidence);
+  if (!evidence_read.ok()) {
+    return evidence_read;
+  }
   if (evidence.has_value()) {
     auto parsed_evidence = Digest::from_hex(*evidence);
     if (!parsed_evidence.has_value()) {
@@ -710,8 +759,12 @@ Result<EvolutionManifest> manifest_from_json(const Json& value) {
     return malformed("manifest min_participants is missing or out of range");
   }
   manifest.window.min_participants = static_cast<std::uint32_t>(*participants);
-  manifest.window.require_read_only_shared_phase =
-      json_bool_or(*window, "require_read_only_shared_phase", true);
+  manifest.window.require_read_only_shared_phase = true;
+  const Status shared_phase = declared_bool(*window, "require_read_only_shared_phase",
+                                            manifest.window.require_read_only_shared_phase);
+  if (!shared_phase.ok()) {
+    return shared_phase;
+  }
 
   const Json* migrations = value.find("migrations");
   if (migrations == nullptr || !migrations->is_array()) {
@@ -790,7 +843,11 @@ Result<EvolutionManifest> manifest_from_json(const Json& value) {
     }
   }
 
-  const auto digest_text = json_string(value, "digest");
+  std::optional<std::string> digest_text;
+  const Status digest_read = declared_string(value, "digest", digest_text);
+  if (!digest_read.ok()) {
+    return digest_read;
+  }
   if (digest_text.has_value()) {
     auto parsed_digest = Digest::from_hex(*digest_text);
     if (!parsed_digest.has_value()) {

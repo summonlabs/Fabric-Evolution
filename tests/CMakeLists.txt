@@ -43,3 +43,14 @@ add_test(NAME fabric_evolution_package_consumer
     -DFABRIC_EVOLUTION_GENERATOR=${CMAKE_GENERATOR}
     -DFABRIC_EVOLUTION_BUILD_TYPE=${CMAKE_BUILD_TYPE}
     -P ${CMAKE_CURRENT_SOURCE_DIR}/downstream/run_consumer.cmake)
+
+# One case for each promise that was once broken, an executable for each subject.
+foreach(subject IN ITEMS authority persistence manifest migration transport node replication
+        controller recovery cli)
+  set(suite "test_contract_${subject}")
+  add_executable(${suite} contract/test_contract_${subject}.cpp test_main.cpp)
+  target_link_libraries(${suite} PRIVATE fabric_evolution fabric_evolution_test_support)
+  fabric_evolution_strict(${suite})
+  target_include_directories(${suite} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME ${suite} COMMAND ${suite})
+endforeach()

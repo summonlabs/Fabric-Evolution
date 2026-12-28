@@ -63,6 +63,7 @@ class TcpConnection {
  private:
   SocketHandle handle_ = kInvalidSocket;
   FrameDecoder decoder_;
+  std::deque<Frame> pending_;
   FrameLimits limits_;
   std::string peer_;
 };

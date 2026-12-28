@@ -94,6 +94,11 @@ int main(int argc, char** argv) {
     return 2;
   }
   options.lease_ttl_ms = lease_ttl;
+  const std::uint64_t run_ms = args.u64_or("--run-ms", 0);
+  if (!args.ok()) {
+    std::fprintf(stderr, "error: %s\n", args.error().c_str());
+    return 2;
+  }
 
   SystemClock clock;
   EvolutionController controller(options, *registry, clock);
@@ -116,7 +121,6 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
 
-  const std::uint64_t run_ms = args.u64_or("--run-ms", 0);
   const auto started_at = std::chrono::steady_clock::now();
   while (g_stop == 0) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));

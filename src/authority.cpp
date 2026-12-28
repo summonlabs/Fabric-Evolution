@@ -355,7 +355,7 @@ Result<AuthorityLease> AuthorityRegistry::grant(const GrantRequest& request) {
                            Json::object({{"shard", Json(request.shard.str())},
                                  {"limit", Json(static_cast<std::uint64_t>(kMaxReadOnlyLeasesPerShard))}}));
     }
-  } else {
+  } else if (request.mode == AuthorityMode::Mutating) {
     // A new mutating holder is a new generation. Generation is the axis that
     // makes every claim minted by the previous holder permanently stale, and it
     // is bumped only when mutation authority changes hands so that a read-only
@@ -393,7 +393,16 @@ Result<AuthorityLease> AuthorityRegistry::grant(const GrantRequest& request) {
   lease.reason = request.reason;
   authority->leases.push_back(lease);
   if (authority->leases.size() > kMaxLeaseHistoryPerShard) {
-    authority->leases.erase(authority->leases.begin());
+    // Only history is forgotten. A lease that is still active or being fenced
+    // is what keeps a second holder out.
+    const auto ended = std::find_if(
+        authority->leases.begin(), authority->leases.end(), [now_ms](const AuthorityLease& candidate) {
+          const LeaseState state = effective_state(candidate, now_ms);
+          return state != LeaseState::Active && state != LeaseState::Fencing;
+        });
+    if (ended != authority->leases.end()) {
+      authority->leases.erase(ended);
+    }
   }
   return lease;
 }
@@ -434,15 +443,6 @@ Status AuthorityRegistry::request_fence(const ShardId& shard, const IncarnationI
   const TimestampMs now_ms = clock_->now_ms();
   expire_in_place(*authority, now_ms);
 
-  for (const FenceRecord& fence : authority->fences) {
-    if (!fence.acknowledged && fence.target == target) {
-      // Idempotent: a duplicate fence request returns the outstanding fence.
-      return Status::error(ErrorCode::DuplicateFrame, "fence already outstanding for this incarnation",
-                           Json::object({{"fence_id", Json(fence.id.value())},
-                                 {"generation", Json(fence.generation.value())}}));
-    }
-  }
-
   AuthorityLease* holder = nullptr;
   for (AuthorityLease& lease : authority->leases) {
     if (lease.holder == target && lease.mode == AuthorityMode::Mutating &&
@@ -452,6 +452,16 @@ Status AuthorityRegistry::request_fence(const ShardId& shard, const IncarnationI
     }
   }
   if (holder == nullptr) {
+    // An outstanding fence covers the lease it was issued for. Once that lease
+    // has lapsed and the target holds a new one, the new one needs its own.
+    for (const FenceRecord& fence : authority->fences) {
+      if (!fence.acknowledged && fence.target == target) {
+        // Idempotent: a duplicate fence request returns the outstanding fence.
+        return Status::error(ErrorCode::DuplicateFrame, "fence already outstanding for this incarnation",
+                             Json::object({{"fence_id", Json(fence.id.value())},
+                                   {"generation", Json(fence.generation.value())}}));
+      }
+    }
     return Status::error(ErrorCode::NotFound, "no active mutating lease held by the fence target",
                          Json::object({{"shard", Json(shard.str())}, {"target", Json(target.to_string())}}));
   }
@@ -479,7 +489,9 @@ Status AuthorityRegistry::request_fence(const ShardId& shard, const IncarnationI
   holder->state = LeaseState::Fencing;
   authority->fences.push_back(fence);
   if (authority->fences.size() > kMaxFenceHistoryPerShard) {
-    authority->fences.erase(authority->fences.begin());
+    const auto settled = std::find_if(authority->fences.begin(), authority->fences.end(),
+                                      [](const FenceRecord& candidate) { return candidate.acknowledged; });
+    authority->fences.erase(settled != authority->fences.end() ? settled : authority->fences.begin());
   }
   return Status::success();
 }

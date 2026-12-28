@@ -69,6 +69,8 @@ class EpochLog {
   void clear_in_memory() noexcept { events_.clear(); }
 
  private:
+  [[nodiscard]] Status rewrite(const std::vector<EpochEvent>& events) const;
+
   std::string path_;
   std::size_t capacity_;
   std::vector<EpochEvent> events_;

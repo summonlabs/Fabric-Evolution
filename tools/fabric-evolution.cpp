@@ -55,8 +55,10 @@ void usage() {
   }
   host = text.substr(0, colon);
   try {
-    const unsigned long parsed = std::stoul(text.substr(colon + 1));
-    if (parsed == 0 || parsed > 65535) {
+    const std::string digits = text.substr(colon + 1);
+    std::size_t used = 0;
+    const unsigned long parsed = std::stoul(digits, &used);
+    if (used != digits.size() || parsed == 0 || parsed > 65535) {
       return false;
     }
     port = static_cast<std::uint16_t>(parsed);
@@ -189,6 +191,10 @@ int main(int argc, char** argv) {
 
   ServerOptions options;
   options.io_deadline_ms = args.u64_or("--deadline-ms", 30000);
+  if (!args.ok()) {
+    std::fprintf(stderr, "error: %s\n", args.error().c_str());
+    return 2;
+  }
 
   RpcRequest request;
   request.id = "cli";

@@ -5,6 +5,7 @@
 #include "fabric/evolution/node.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <random>
 
 namespace fabric::evolution {
@@ -103,30 +104,6 @@ namespace {
   return out;
 }
 
-[[nodiscard]] Result<FeatureSet> parse_features(const Json& value, const char* field) {
-  FeatureSet set;
-  if (value.is_null()) {
-    return set;
-  }
-  if (!value.is_array()) {
-    return malformed(std::string(field) + " must be an array of feature names");
-  }
-  std::vector<std::string> names;
-  for (std::size_t index = 0; index < value.size(); ++index) {
-    const std::string* name = value.at(index).try_string();
-    if (name == nullptr) {
-      return malformed(std::string(field) + " entries must be strings");
-    }
-    names.push_back(*name);
-  }
-  std::string error;
-  const auto parsed = FeatureSet::from_names(names, error);
-  if (!parsed.has_value()) {
-    return malformed(error);
-  }
-  return *parsed;
-}
-
 [[nodiscard]] std::string_view lifecycle_name(NodeLifecycle lifecycle) noexcept {
   switch (lifecycle) {
     case NodeLifecycle::Unopened:
@@ -144,6 +121,12 @@ namespace {
   }
   return "unknown";
 }
+
+// The record window is bounded by its contents as well as by its length, so the
+// log stays readable at the next boot.
+constexpr std::uint64_t kMaxWindowBytes = 32ULL * 1024ULL * 1024ULL;
+// A batch of records and the request that carries it on have to fit a frame.
+constexpr std::size_t kMaxBatchBytes = 512U * 1024U;
 
 }  // namespace
 
@@ -312,18 +295,29 @@ Status ControlPlaneNode::save_identity() {
 
 Status ControlPlaneNode::load_state() {
   if (!path_exists(state_path())) {
+    if (path_exists(state_path() + ".prev") || path_exists(records_path())) {
+      return Status::error(ErrorCode::IntegrityFailure,
+                           "durable node state is missing although this component has stored state before",
+                           Json::object({{"path", Json(state_path())}}));
+    }
     document_ = StateDocument(options_.schema);
     lsn_ = LogSequenceNumber::from_value(0);
     return Status::success();
   }
-  auto recovered = read_integrity_file_with_recovery(state_path(), true);
+  // The copy kept alongside is one commit older. Booting from it would drop the
+  // last acknowledged write, so a damaged state file stops the boot.
+  auto recovered = read_integrity_file_with_recovery(state_path(), false);
   if (!recovered.ok()) {
     return Status::error(recovered.status().code(),
                          "durable node state is damaged and cannot be recovered: " +
                              recovered.status().message(),
                          recovered.status().detail());
   }
-  const JsonParseResult parsed = parse_json(recovered.value().payload);
+  // Everything save_state() accepts has to be readable again.
+  JsonParseLimits limits;
+  limits.max_bytes = kMaxIntegrityPayloadBytes;
+  limits.max_container_entries = kMaxStateFields + 1;
+  const JsonParseResult parsed = parse_json(recovered.value().payload, limits);
   if (!parsed.ok()) {
     return Status::error(ErrorCode::IntegrityFailure,
                          "durable node state is not valid JSON: " + parsed.error);
@@ -360,14 +354,20 @@ Status ControlPlaneNode::load_state() {
     }
   }
   if (const Json* lease = document.find("lease")) {
-    auto parsed_lease = authority_lease_from_json(*lease);
-    if (parsed_lease.ok()) {
-      lease_ = parsed_lease.take();
-      // A lease restored from disk is evidence, not authority: it stays
-      // unconfirmed until the controller re-establishes it for this incarnation.
-      lease_->attested = false;
-      lease_confirmed_ = false;
+    // The registry's lease id is not part of a grant, so a component stores none.
+    Json stored = *lease;
+    if (json_u64_or(stored, "id", 0) == 0) {
+      stored.set("id", Json(1));
     }
+    auto parsed_lease = authority_lease_from_json(stored);
+    if (!parsed_lease.ok()) {
+      return parsed_lease.status();
+    }
+    lease_ = parsed_lease.take();
+    // A lease restored from disk is evidence, not authority: it stays
+    // unconfirmed until the controller re-establishes it for this incarnation.
+    lease_->attested = false;
+    lease_confirmed_ = false;
   }
   last_snapshot_lsn_ = LogSequenceNumber::from_value(json_u64_or(document, "snapshot_lsn", 0));
   last_snapshot_id_ = SnapshotId::from_value(json_u64_or(document, "snapshot_id", 0));
@@ -426,7 +426,17 @@ Status ControlPlaneNode::load_records() {
     }
     records_.push_back(entry.take());
   }
-  if (dropped_uncommitted) {
+  // The window serves incremental catch-up, so it is the unbroken run of records
+  // that ends at the committed position. Anything before a gap cannot be used.
+  std::size_t start = records_.size();
+  std::uint64_t expected = lsn_.value();
+  while (start > 0 && records_[start - 1].lsn.value() == expected) {
+    --start;
+    --expected;
+  }
+  const bool gap = start > 0;
+  records_.erase(records_.begin(), records_.begin() + static_cast<std::ptrdiff_t>(start));
+  if (dropped_uncommitted || gap || report.value().truncated || report.value().damaged) {
     return rewrite_records();
   }
   return Status::success();
@@ -449,13 +459,59 @@ Status ControlPlaneNode::rewrite_records() {
 }
 
 Status ControlPlaneNode::append_record_entry(const ReplicationRecord& record) {
+  if (records_stale_) {
+    const Status cleaned = rewrite_records();
+    if (!cleaned.ok()) {
+      return cleaned;
+    }
+    records_stale_ = false;
+  }
   const Status appended = append_record(records_path(), record.to_json().dump());
   if (!appended.ok()) {
-    return appended;
+    records_stale_ = true;
   }
-  records_.push_back(record);
-  if (records_.size() > options_.max_log_records) {
-    return compact_records();
+  return appended;
+}
+
+Status ControlPlaneNode::commit_records(StateDocument next, std::vector<ReplicationRecord> entries) {
+  if (entries.empty()) {
+    return Status::success();
+  }
+  Status status = Status::success();
+  for (const ReplicationRecord& entry : entries) {
+    status = append_record_entry(entry);
+    if (!status.ok()) {
+      break;
+    }
+  }
+  if (status.ok()) {
+    std::swap(document_, next);
+    const LogSequenceNumber previous_lsn = lsn_;
+    lsn_ = entries.back().lsn;
+    operation_id_ += entries.size();
+    status = save_state();
+    if (!status.ok()) {
+      std::swap(document_, next);
+      lsn_ = previous_lsn;
+      operation_id_ -= entries.size();
+    }
+  }
+  if (!status.ok()) {
+    // The state file is the commit point and it did not move. The records that
+    // reached the log were refused, so they leave it before the next append.
+    records_stale_ = !rewrite_records().ok();
+    return status;
+  }
+  records_.insert(records_.end(), std::make_move_iterator(entries.begin()),
+                  std::make_move_iterator(entries.end()));
+  std::uint64_t bytes = 0;
+  for (const ReplicationRecord& record : records_) {
+    bytes += record.key.size() + record.value.size();
+  }
+  if (records_.size() > options_.max_log_records || bytes > kMaxWindowBytes) {
+    // The records are committed. A log that could not be shortened stays whole
+    // and is shortened by a later write.
+    (void)compact_records();
   }
   return Status::success();
 }
@@ -463,7 +519,15 @@ Status ControlPlaneNode::append_record_entry(const ReplicationRecord& record) {
 Status ControlPlaneNode::compact_records() {
   const std::size_t keep = options_.max_log_records / 2 == 0 ? 1 : options_.max_log_records / 2;
   std::vector<ReplicationRecord> retained;
-  const std::size_t start = records_.size() > keep ? records_.size() - keep : 0;
+  std::size_t start = records_.size() > keep ? records_.size() - keep : 0;
+  std::uint64_t bytes = 0;
+  for (std::size_t index = records_.size(); index > start; --index) {
+    bytes += records_[index - 1].key.size() + records_[index - 1].value.size();
+    if (bytes > kMaxWindowBytes / 2) {
+      start = index;
+      break;
+    }
+  }
   std::string payload;
   for (std::size_t index = start; index < records_.size(); ++index) {
     retained.push_back(records_[index]);
@@ -491,25 +555,42 @@ Status ControlPlaneNode::apply_write(const std::string& key, const std::string& 
   if (!next.has_value()) {
     return Status::error(ErrorCode::BoundsExceeded, "log sequence number space is exhausted");
   }
-  const Status put = document_.put(key, value);
+  StateDocument document = document_;
+  const Status put = document.put(key, value);
   if (!put.ok()) {
     return put;
   }
-  lsn_ = *next;
-  operation_id_ += 1;
   ReplicationRecord record;
-  record.lsn = lsn_;
+  record.lsn = *next;
   record.key = key;
   record.value = value;
   record.epoch = epoch;
   record.generation = generation;
   record.origin = origin;
   record.digest = replication_record_digest(record);
-  const Status appended = append_record_entry(record);
-  if (!appended.ok()) {
-    return appended;
+  std::vector<ReplicationRecord> entries;
+  entries.push_back(std::move(record));
+  return commit_records(std::move(document), std::move(entries));
+}
+
+bool ControlPlaneNode::owns_shard() const {
+  return lease_.has_value() && lease_confirmed_ && lease_->mode == AuthorityMode::Mutating &&
+         clock_->now_ms() < lease_->expires_at_ms;
+}
+
+// A successor is written to only until it owns the shard. A replayed frame that
+// arrives later must not replace what the owner has accepted since.
+Status ControlPlaneNode::refuse_as_successor(std::string_view op) const {
+  if (lifecycle_ == NodeLifecycle::Retired) {
+    return Status::error(ErrorCode::NotAuthoritative, "node is retired and refuses every operation",
+                         Json::object({{"op", Json(std::string(op))}}));
   }
-  return save_state();
+  if (owns_shard()) {
+    return Status::error(ErrorCode::IllegalTransition,
+                         "component already holds the shard's mutating authority",
+                         Json::object({{"op", Json(std::string(op))}}));
+  }
+  return Status::success();
 }
 
 Status ControlPlaneNode::require_authority(const AuthorityClaim& claim, AuthorityMode required,
@@ -522,7 +603,7 @@ Status ControlPlaneNode::require_authority(const AuthorityClaim& claim, Authorit
     return Status::error(ErrorCode::StaleAuthority, "node has been fenced",
                          Json::object({{"op", Json(std::string(op))}}));
   }
-  if (!lease_.has_value()) {
+  if (!lease_.has_value() || lease_->holder != incarnation_) {
     return Status::error(ErrorCode::NotAuthoritative, "node holds no authority lease",
                          Json::object({{"op", Json(std::string(op))}}));
   }
@@ -539,6 +620,11 @@ Status ControlPlaneNode::require_authority(const AuthorityClaim& claim, Authorit
   }
   if (!claim.is_valid()) {
     return invalid_argument("authority claim is incomplete");
+  }
+  if (claim.shard != options_.shard) {
+    return Status::error(ErrorCode::NotAuthoritative, "authority claim names a different shard",
+                         Json::object({{"claimed", Json(claim.shard.str())},
+                                       {"served", Json(options_.shard.str())}}));
   }
   if (claim.incarnation != incarnation_) {
     return Status::error(ErrorCode::StaleIncarnation,
@@ -851,6 +937,18 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
         response.status = malformed("successor prepare target schema is out of range");
         return response;
       }
+      if (*target_schema != options_.schema.value()) {
+        response.status = Status::error(
+            ErrorCode::MigrationFailure,
+            "this component does not run the manifest target schema version",
+            Json::object({{"running", Json(options_.schema.value())}, {"required", Json(*target_schema)}}));
+        return response;
+      }
+      const Status refused = refuse_as_successor(request.op);
+      if (!refused.ok()) {
+        response.status = refused;
+        return response;
+      }
       const Json* source = body.find("source");
       if (source == nullptr) {
         response.status = invalid_argument("successor prepare requires the source binding");
@@ -955,6 +1053,11 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
                                       "successor was not prepared for this handoff");
       return response;
     }
+    const Status refused = refuse_as_successor(request.op);
+    if (!refused.ok()) {
+      response.status = refused;
+      return response;
+    }
     const Json* snapshot = body.find("snapshot");
     if (snapshot == nullptr || !snapshot->is_object()) {
       response.status = invalid_argument("install_snapshot requires a snapshot object");
@@ -1005,19 +1108,29 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
                         {"expected_schema", Json(expected_source_->schema.value())}}));
       return response;
     }
-    document_ = std::move(incoming);
-    lsn_ = LogSequenceNumber::from_value(*snapshot_lsn);
-    operation_id_ = *snapshot_lsn;
-    records_.clear();
     const Status truncated = write_bytes_atomic(records_path(), "");
     if (!truncated.ok()) {
       response.status = truncated;
       return response;
     }
+    records_.clear();
+    records_stale_ = false;
+    std::swap(document_, incoming);
+    const LogSequenceNumber previous_lsn = lsn_;
+    const std::uint64_t previous_operation = operation_id_;
+    const Digest previous_digest = recorded_snapshot_digest_;
+    const LogSequenceNumber previous_snapshot_lsn = last_snapshot_lsn_;
+    lsn_ = LogSequenceNumber::from_value(*snapshot_lsn);
+    operation_id_ = *snapshot_lsn;
     recorded_snapshot_digest_ = computed;
     last_snapshot_lsn_ = lsn_;
     const Status saved = save_state();
     if (!saved.ok()) {
+      std::swap(document_, incoming);
+      lsn_ = previous_lsn;
+      operation_id_ = previous_operation;
+      recorded_snapshot_digest_ = previous_digest;
+      last_snapshot_lsn_ = previous_snapshot_lsn;
       response.status = saved;
       return response;
     }
@@ -1038,10 +1151,12 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
         std::min<std::uint64_t>(requested, options_.max_records_per_response));
     const LogSequenceNumber from = LogSequenceNumber::from_value(*from_lsn);
     const LogSequenceNumber oldest = records_.empty() ? lsn_ : records_.front().lsn;
-    const bool truncated = *from_lsn != 0 && from < oldest && !records_.empty() &&
-                           records_.front().lsn.value() > from.value() + 1;
+    // The window cannot continue from a position when the record after it is no
+    // longer there, whatever the position is.
+    const bool truncated = from < lsn_ && (records_.empty() || records_.front().lsn.value() - 1 > from.value());
     Json entries = Json::array();
     std::size_t emitted = 0;
+    std::size_t emitted_bytes = 0;
     for (const ReplicationRecord& record : records_) {
       if (record.lsn.value() <= from.value()) {
         continue;
@@ -1049,7 +1164,12 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
       if (emitted >= limit) {
         break;
       }
-      entries.push_back(record.to_json());
+      Json entry = record.to_json();
+      emitted_bytes += entry.dump().size();
+      if (emitted > 0 && emitted_bytes > kMaxBatchBytes) {
+        break;
+      }
+      entries.push_back(std::move(entry));
       ++emitted;
     }
     response.body = Json::object({{"records", std::move(entries)},
@@ -1091,6 +1211,11 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
                         {"expected", source_binding_to_json(*expected_source_)}}));
       return response;
     }
+    const Status refused = refuse_as_successor(request.op);
+    if (!refused.ok()) {
+      response.status = refused;
+      return response;
+    }
     const Json* entries = body.find("records");
     if (entries == nullptr || !entries->is_array()) {
       response.status = invalid_argument("apply_records requires a records array");
@@ -1104,7 +1229,18 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
                                                                   options_.max_records_per_response))}}));
       return response;
     }
-    std::size_t applied = 0;
+    if (entries->size() > 0 && document_.schema() != expected_source_->schema) {
+      // The records are written in the source schema. Added to a state that has
+      // already been migrated they would never be migrated themselves.
+      response.status = Status::error(
+          ErrorCode::MigrationFailure, "replicated records are not in the schema of the successor state",
+          Json::object({{"state_schema", Json(document_.schema().value())},
+                        {"record_schema", Json(expected_source_->schema.value())}}));
+      return response;
+    }
+    StateDocument document = document_;
+    LogSequenceNumber position = lsn_;
+    std::vector<ReplicationRecord> accepted;
     for (std::size_t index = 0; index < entries->size(); ++index) {
       auto record = ReplicationRecord::from_json(entries->at(index));
       if (!record.ok()) {
@@ -1119,31 +1255,26 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
                                                       {"expected", Json(expected_source_->source.to_string())}}));
         return response;
       }
-      const auto expected_lsn = lsn_.next();
+      const auto expected_lsn = position.next();
       if (!expected_lsn.has_value() || entry.lsn != *expected_lsn) {
         response.status = Status::error(
             ErrorCode::NotReady, "replicated record is not the next expected log position",
             Json::object({{"record_lsn", Json(entry.lsn.value())},
-                          {"expected_lsn", Json(lsn_.value() + 1)}}));
+                          {"expected_lsn", Json(position.value() + 1)}}));
         return response;
       }
-      const Status put = document_.put(entry.key, entry.value);
+      const Status put = document.put(entry.key, entry.value);
       if (!put.ok()) {
         response.status = put;
         return response;
       }
-      lsn_ = entry.lsn;
-      operation_id_ += 1;
-      const Status appended = append_record_entry(entry);
-      if (!appended.ok()) {
-        response.status = appended;
-        return response;
-      }
-      ++applied;
+      position = entry.lsn;
+      accepted.push_back(entry);
     }
-    const Status saved = save_state();
-    if (!saved.ok()) {
-      response.status = saved;
+    const std::size_t applied = accepted.size();
+    const Status committed = commit_records(std::move(document), std::move(accepted));
+    if (!committed.ok()) {
+      response.status = committed;
       return response;
     }
     response.body = Json::object({{"applied", Json(static_cast<std::uint64_t>(applied))},
@@ -1167,7 +1298,7 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
     const auto target_schema = json_u64_or(body, "target_schema", 0);
     std::string reason = "ready";
     bool ready = true;
-    if (document_.schema().value() != static_cast<std::uint32_t>(target_schema)) {
+    if (document_.schema().value() != target_schema) {
       ready = false;
       reason = "successor state has not been migrated to the manifest target schema";
     } else if (target_lsn != 0 && lsn_.value() < target_lsn) {
@@ -1211,6 +1342,18 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
       return response;
     }
     const FenceId id = FenceId::from_value(*fence_id);
+    // The generation of the fence outdates every grant issued before it, also
+    // one that is still on its way.
+    if (const auto fenced_generation = json_u64(body, "generation")) {
+      fenced_epoch_ = EpochNumber::from_value(json_u64_or(body, "epoch", 0));
+      fenced_generation_ = Generation::from_value(*fenced_generation);
+    }
+    if (lifecycle_ == NodeLifecycle::Retired) {
+      // Retirement is final and already stronger than a fence.
+      response.body = Json::object({{"acknowledged", Json(true)}, {"idempotent", Json(true)},
+                                    {"fence_id", Json(id.value())}});
+      return response;
+    }
     if (lifecycle_ == NodeLifecycle::Fenced && last_fence_id_ == id) {
       response.body = Json::object({{"acknowledged", Json(true)}, {"idempotent", Json(true)},
                                     {"fence_id", Json(id.value())}});
@@ -1225,6 +1368,8 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
     last_fence_id_ = id;
     const Status saved = save_state();
     if (!saved.ok()) {
+      // It stays fenced, but the repeated request has to store that again.
+      last_fence_id_ = FenceId::invalid();
       response.status = saved;
       return response;
     }
@@ -1275,6 +1420,35 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
       response.status = Status::error(ErrorCode::BoundsExceeded, "grant_authority ttl is out of range");
       return response;
     }
+    if (const Json* target = body.find("target")) {
+      auto addressed = incarnation_from_json(*target);
+      if (!addressed.ok()) {
+        response.status = addressed.status();
+        return response;
+      }
+      if (addressed.value() != incarnation_) {
+        response.status = Status::error(
+            ErrorCode::StaleIncarnation, "grant names a different incarnation than this process",
+            Json::object({{"target", Json(addressed.value().to_string())},
+                          {"current", Json(incarnation_.to_string())}}));
+        return response;
+      }
+    }
+    // A grant older than what this component has already seen is a replay.
+    const EpochNumber granted_epoch = EpochNumber::from_value(*epoch);
+    const Generation granted_generation = Generation::from_value(*generation);
+    const auto outdated = [&](EpochNumber seen_epoch, Generation seen_generation, bool inclusive) {
+      return granted_epoch < seen_epoch ||
+             (granted_epoch == seen_epoch && (granted_generation < seen_generation ||
+                                              (inclusive && granted_generation == seen_generation)));
+    };
+    if ((lease_.has_value() && outdated(lease_->epoch, lease_->generation, false)) ||
+        (fenced_generation_.is_valid() && outdated(fenced_epoch_, fenced_generation_, true))) {
+      response.status = Status::error(
+          ErrorCode::StaleGeneration, "grant is older than the authority this component has already seen",
+          Json::object({{"epoch", Json(*epoch)}, {"generation", Json(*generation)}}));
+      return response;
+    }
     AuthorityLease lease;
     lease.shard = options_.shard;
     lease.holder = incarnation_;
@@ -1289,11 +1463,18 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
     lease.attestation_seq = 1;
     lease.handoff = handoff;
     lease.reason = "granted by the evolution controller";
+    const std::optional<AuthorityLease> previous_lease = lease_;
+    const bool previously_confirmed = lease_confirmed_;
+    const NodeLifecycle previous_lifecycle = lifecycle_;
     lease_ = lease;
     lease_confirmed_ = true;
     lifecycle_ = NodeLifecycle::Serving;
     const Status saved = save_state();
     if (!saved.ok()) {
+      // The answer is a refusal, so the component does not act on the grant.
+      lease_ = previous_lease;
+      lease_confirmed_ = previously_confirmed;
+      lifecycle_ = previous_lifecycle;
       response.status = saved;
       return response;
     }
@@ -1321,6 +1502,16 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
                                       "reattest token does not match the recorded lease");
       return response;
     }
+    if (lease_->holder != incarnation_) {
+      response.status = Status::error(ErrorCode::StaleIncarnation,
+                                      "the recorded lease was granted to an earlier incarnation");
+      return response;
+    }
+    if (lease_->state != LeaseState::Active || lifecycle_ != NodeLifecycle::Serving) {
+      response.status = Status::error(ErrorCode::StaleAuthority,
+                                      "cannot re-attest a lease that was fenced or revoked");
+      return response;
+    }
     if (clock_->now_ms() >= lease_->expires_at_ms) {
       response.status = Status::error(ErrorCode::StaleAuthority, "cannot re-attest an expired lease");
       return response;
@@ -1339,6 +1530,16 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
     const Status parsed_handoff = parse_handoff_id(body, handoff);
     if (!parsed_handoff.ok()) {
       response.status = parsed_handoff;
+      return response;
+    }
+    if (!expected_source_.has_value() || expected_source_->handoff != handoff) {
+      response.status = Status::error(ErrorCode::IllegalTransition,
+                                      "successor was not prepared for this handoff");
+      return response;
+    }
+    const Status refused = refuse_as_successor(request.op);
+    if (!refused.ok()) {
+      response.status = refused;
       return response;
     }
     const Json* steps = body.find("steps");
@@ -1366,7 +1567,7 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
       response.status = outcome.status();
       return response;
     }
-    document_ = std::move(working);
+    MigrationJournal journal = journal_;
     for (const MigrationStepRecord& record : outcome.value().steps) {
       MigrationJournalRecord entry;
       entry.shard = options_.shard;
@@ -1377,14 +1578,18 @@ RpcResponse ControlPlaneNode::dispatch(const RpcRequest& request) {
       entry.state_digest_after = record.state_digest_after;
       entry.applied_at_ms = clock_->now_ms();
       entry.irreversible_boundary = record.irreversible_boundary;
-      const Status recorded = journal_.record(entry);
+      const Status recorded = journal.record(entry);
       if (!recorded.ok()) {
         response.status = recorded;
         return response;
       }
     }
+    std::swap(document_, working);
+    std::swap(journal_, journal);
     const Status saved = save_state();
     if (!saved.ok()) {
+      std::swap(document_, working);
+      std::swap(journal_, journal);
       response.status = saved;
       return response;
     }

@@ -11,6 +11,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -23,7 +24,7 @@ volatile std::sig_atomic_t g_stop = 0;
 
 extern "C" void on_signal(int) { g_stop = 1; }
 
-[[nodiscard]] fabric::evolution::FeatureSet parse_features(const std::string& text) {
+[[nodiscard]] std::optional<fabric::evolution::FeatureSet> parse_features(const std::string& text) {
   fabric::evolution::FeatureSet set;
   std::size_t start = 0;
   while (start <= text.size()) {
@@ -32,9 +33,11 @@ extern "C" void on_signal(int) { g_stop = 1; }
         comma == std::string::npos ? text.substr(start) : text.substr(start, comma - start);
     if (!name.empty()) {
       const auto feature = fabric::evolution::feature_from_name(name);
-      if (feature.has_value()) {
-        set.add(*feature);
+      if (!feature.has_value()) {
+        std::fprintf(stderr, "error: unknown feature: %s\n", name.c_str());
+        return std::nullopt;
       }
+      set.add(*feature);
     }
     if (comma == std::string::npos) {
       break;
@@ -116,13 +119,22 @@ int main(int argc, char** argv) {
   options.software = *software;
   options.protocol = *protocol;
   options.schema = SchemaVersion::from_value(static_cast<std::uint32_t>(schema));
-  options.features = parse_features(args.value_or("--features", ""));
+  const auto features = parse_features(args.value_or("--features", ""));
+  if (!features.has_value()) {
+    return 2;
+  }
+  options.features = *features;
   const std::uint64_t lease_ttl = args.u64_or("--lease-ttl-ms", 6000);
   if (lease_ttl == 0) {
     std::fprintf(stderr, "error: --lease-ttl-ms must be positive\n");
     return 2;
   }
   options.lease_ttl_ms = lease_ttl;
+  const std::uint64_t run_ms = args.u64_or("--run-ms", 0);
+  if (!args.ok()) {
+    std::fprintf(stderr, "error: %s\n", args.error().c_str());
+    return 2;
+  }
 
   SystemClock clock;
   ControlPlaneNode node(options, clock);
@@ -146,7 +158,6 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
 
-  const std::uint64_t run_ms = args.u64_or("--run-ms", 0);
   const auto started_at = std::chrono::steady_clock::now();
   while (g_stop == 0) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));

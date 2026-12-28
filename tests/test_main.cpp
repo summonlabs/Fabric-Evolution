@@ -9,12 +9,32 @@
 
 #include "support/test_harness.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #if defined(_WIN32) && defined(_DEBUG)
 #include <crtdbg.h>
 #endif
 
 namespace fabric::evolution::test {
 namespace {
+
+// The processes a test starts end with the test program, however it ends.
+void bind_children_to_this_process() {
+#if defined(_WIN32)
+  const HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+  ::AssignProcessToJobObject(job, ::GetCurrentProcess());
+#endif
+}
 
 Registry* g_registry = nullptr;
 
@@ -39,8 +59,15 @@ int run_all(const RunOptions& options) {
     if (!options.filter.empty() && full.find(options.filter) == std::string::npos) {
       continue;
     }
+    if (!options.only.empty() && test_case.name != options.only) {
+      continue;
+    }
     selected.push_back(&test_case);
   }
+  if (!options.only.empty() && selected.empty()) {
+    return 2;
+  }
+  bind_children_to_this_process();
 
   if (options.list_only) {
     for (const TestCase* test_case : selected) {
@@ -120,6 +147,8 @@ int main(int argc, char** argv) {
       options.list_only = true;
     } else if (argument == "--verbose" || argument == "-v") {
       options.verbose = true;
+    } else if (argument == "--case" && index + 1 < argc) {
+      options.only = argv[++index];
     } else if (argument.rfind("--filter=", 0) == 0) {
       options.filter = argument.substr(std::strlen("--filter="));
     } else if (argument.rfind("--repeat=", 0) == 0) {

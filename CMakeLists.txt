@@ -108,6 +108,8 @@ target_include_directories(fabric_evolution
 )
 fabric_evolution_strict(fabric_evolution)
 target_compile_features(fabric_evolution PUBLIC cxx_std_20)
+find_package(Threads REQUIRED)
+target_link_libraries(fabric_evolution PUBLIC Threads::Threads)
 
 if(WIN32)
   target_link_libraries(fabric_evolution PUBLIC ws2_32)
@@ -158,6 +160,9 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE
 # ---------------------------------------------------------------------------
 if(FABRIC_EVOLUTION_BUILD_TOOLS)
   add_subdirectory(tools)
+elseif(FABRIC_EVOLUTION_BUILD_TESTS OR FABRIC_EVOLUTION_BUILD_BENCHMARKS)
+  # The multi-process harness starts the tools, so they are built but not installed.
+  add_subdirectory(tools EXCLUDE_FROM_ALL)
 endif()
 if(FABRIC_EVOLUTION_BUILD_EXAMPLES)
   add_subdirectory(examples)

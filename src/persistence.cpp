@@ -65,6 +65,25 @@ constexpr std::size_t kRecordHeaderBytes = 24;  // magic(4) + version(4) + lengt
   return Status::success();
 }
 
+[[nodiscard]] Status copy_over(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+  // The filesystem library of MinGW refuses to overwrite an existing file.
+  if (CopyFileA(from.c_str(), to.c_str(), FALSE) == 0) {
+    return Status::error(ErrorCode::IoFailure, "cannot refresh the integrity file backup",
+                         Json::object({{"path", Json(from)},
+                               {"win32_error", Json(static_cast<std::uint64_t>(GetLastError()))}}));
+  }
+#else
+  std::error_code error;
+  std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing, error);
+  if (error) {
+    return Status::error(ErrorCode::IoFailure, "cannot refresh the integrity file backup",
+                         Json::object({{"path", Json(from)}, {"error", Json(error.message())}}));
+  }
+#endif
+  return Status::success();
+}
+
 [[nodiscard]] Status replace_file(const std::string& from, const std::string& to) {
 #ifdef _WIN32
   // While a reader has the target open (an inspection, an antivirus or
@@ -100,7 +119,13 @@ constexpr std::size_t kRecordHeaderBytes = 24;  // magic(4) + version(4) + lengt
 #endif
 }
 
-[[nodiscard]] Result<std::string> read_binary_file(const std::string& path) {
+// A record log is bounded by its number of records, not by the size of one
+// integrity file.
+constexpr std::uint64_t kMaxLogFileBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+[[nodiscard]] Result<std::string> read_binary_file(
+    const std::string& path, std::uint64_t limit = static_cast<std::uint64_t>(kMaxIntegrityPayloadBytes) +
+                                                   kIntegrityHeaderBytes) {
   std::ifstream stream(path, std::ios::binary);
   if (!stream) {
     return Status::error(ErrorCode::IoFailure, "cannot open file for reading", Json::object({{"path", Json(path)}}));
@@ -111,8 +136,7 @@ constexpr std::size_t kRecordHeaderBytes = 24;  // magic(4) + version(4) + lengt
   if (size < 0) {
     return Status::error(ErrorCode::IoFailure, "cannot determine file size", Json::object({{"path", Json(path)}}));
   }
-  if (static_cast<std::uint64_t>(size) > static_cast<std::uint64_t>(kMaxIntegrityPayloadBytes) +
-                                                 kIntegrityHeaderBytes) {
+  if (static_cast<std::uint64_t>(size) > limit) {
     return Status::error(ErrorCode::BoundsExceeded, "file exceeds the permitted size",
                          Json::object({{"path", Json(path)}, {"bytes", Json(static_cast<std::uint64_t>(size))}}));
   }
@@ -365,12 +389,9 @@ Status write_integrity_file(const std::string& path, std::string_view payload, b
     if (previous.ok()) {
       previous_digest = previous_info.payload_digest;
       if (keep_backup) {
-        std::error_code error;
-        std::filesystem::copy_file(path, backup_path(path),
-                                   std::filesystem::copy_options::overwrite_existing, error);
-        if (error) {
-          return Status::error(ErrorCode::IoFailure, "cannot refresh the integrity file backup",
-                               Json::object({{"path", Json(path)}, {"error", Json(error.message())}}));
+        const Status copied = copy_over(path, backup_path(path));
+        if (!copied.ok()) {
+          return copied;
         }
       }
     }
@@ -445,6 +466,11 @@ Result<RecoveryOutcome> read_integrity_file_with_recovery(const std::string& pat
   if (!allow_backup) {
     return primary.status();
   }
+  if (primary.status().code() == ErrorCode::IoFailure && path_exists(path)) {
+    // The record is there but could not be read. That says nothing about its
+    // contents, so it is not replaced by an older one.
+    return primary.status();
+  }
   const std::string backup = backup_path(path);
   if (!path_exists(backup)) {
     return Status::error(primary.status().code(),
@@ -499,7 +525,7 @@ Result<LogReadReport> read_records(const std::string& path) {
   if (!path_exists(path)) {
     return report;
   }
-  auto raw = read_binary_file(path);
+  auto raw = read_binary_file(path, kMaxLogFileBytes);
   if (!raw.ok()) {
     return raw.status();
   }

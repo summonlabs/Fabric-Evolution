@@ -75,6 +75,11 @@ constexpr std::size_t kMaxMigrationArgumentBytes = 4096;
       if (!value.ok()) {
         return value.status();
       }
+      if (resolved.spec.reversible && document.contains(key.value())) {
+        return Status::error(ErrorCode::MigrationFailure,
+                             "migration step " + resolved.spec.id.str() +
+                                 " would overwrite an existing field: " + key.value());
+      }
       const Status put = document.put(key.value(), value.value());
       if (!put.ok()) {
         return put;
@@ -179,6 +184,9 @@ constexpr std::size_t kMaxMigrationArgumentBytes = 4096;
       }
       const auto value = document.get(key.value());
       if (!value.has_value()) {
+        if (field_is_optional(resolved)) {
+          break;
+        }
         return Status::error(ErrorCode::MigrationFailure,
                              "migration step " + resolved.spec.id.str() +
                                  " cannot unwrap a field that is absent: " + key.value());
@@ -207,6 +215,9 @@ constexpr std::size_t kMaxMigrationArgumentBytes = 4096;
       }
       const auto value = document.get(key.value());
       if (!value.has_value()) {
+        if (field_is_optional(resolved)) {
+          break;
+        }
         return Status::error(ErrorCode::MigrationFailure,
                              "migration step " + resolved.spec.id.str() +
                                  " cannot lowercase a field that is absent: " + key.value());
@@ -484,17 +495,36 @@ Result<MigrationOutcome> StateMigrator::migrate_backward(StateDocument& document
         reverse.kind = MigrationOpKind::Identity;
         reverse.args = resolved.value().args;
         break;
-      case MigrationOpKind::AddField:
+      case MigrationOpKind::AddField: {
+        const auto key = require_arg(spec, resolved.value().args, "key");
+        if (!key.ok()) {
+          return key.status();
+        }
         reverse.kind = MigrationOpKind::RemoveField;
-        reverse.args["key"] = resolved.value().args.at("key");
+        reverse.args = resolved.value().args;
         break;
-      case MigrationOpKind::RenameField:
+      }
+      case MigrationOpKind::RenameField: {
+        const auto from = require_arg(spec, resolved.value().args, "from");
+        const auto to = require_arg(spec, resolved.value().args, "to");
+        if (!from.ok()) {
+          return from.status();
+        }
+        if (!to.ok()) {
+          return to.status();
+        }
         reverse.kind = MigrationOpKind::RenameField;
-        reverse.args["from"] = resolved.value().args.at("to");
-        reverse.args["to"] = resolved.value().args.at("from");
+        reverse.args = resolved.value().args;
+        reverse.args["from"] = to.value();
+        reverse.args["to"] = from.value();
         break;
+      }
       case MigrationOpKind::WrapValue:
         reverse.kind = MigrationOpKind::UnwrapValue;
+        reverse.args = resolved.value().args;
+        break;
+      case MigrationOpKind::UnwrapValue:
+        reverse.kind = MigrationOpKind::WrapValue;
         reverse.args = resolved.value().args;
         break;
       default:

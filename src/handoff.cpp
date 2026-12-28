@@ -99,7 +99,7 @@ Status validate_handoff_transition(HandoffPhase from, HandoffPhase to) {
   if (from == to) {
     return Status::success();  // idempotent replay
   }
-  if (!is_forward_phase(from) && from != HandoffPhase::NotStarted) {
+  if (is_terminal_phase(from)) {
     return Status::error(ErrorCode::IllegalTransition, "handoff is already in a terminal phase",
                          Json({{"from", Json(std::string(::fabric::evolution::to_string(from)))},
                                {"to", Json(std::string(::fabric::evolution::to_string(to)))}}));

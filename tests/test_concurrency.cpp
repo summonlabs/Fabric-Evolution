@@ -204,6 +204,9 @@ FABRIC_TEST(concurrency, concurrent_status_readers_do_not_disturb_a_handoff) {
         if (!status.ok()) {
           failures.fetch_add(1);
         }
+        // Every call is a connection of its own. Without a pause the readers use
+        // up the local ports of the machine.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
     });
   }

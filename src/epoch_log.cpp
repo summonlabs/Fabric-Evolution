@@ -106,7 +106,9 @@ Status EpochLog::append(const EpochEvent& event) {
   }
   events_.push_back(event);
   if (events_.size() > capacity_ * 2) {
-    return compact();
+    // The event is durable. A journal that could not be shortened stays whole
+    // and is shortened by a later append.
+    (void)compact();
   }
   return Status::success();
 }
@@ -139,21 +141,23 @@ Status EpochLog::replay() {
     }
     events_.push_back(event.take());
   }
-  while (events_.size() > capacity_) {
-    events_.erase(events_.begin());
+  const std::size_t readable = events_.size();
+  if (events_.size() > capacity_) {
+    events_.erase(events_.begin(),
+                  events_.begin() + static_cast<std::ptrdiff_t>(events_.size() - capacity_));
+  }
+  if (tail_damaged_ || readable > events_.size()) {
+    // Behind a damaged record nothing can be read back, so the readable events
+    // are written out again before a new one is appended.
+    return rewrite(events_);
   }
   return Status::success();
 }
 
-Status EpochLog::compact() {
-  std::vector<EpochEvent> retained;
-  const std::size_t keep = capacity_ / 2 == 0 ? 1 : capacity_ / 2;
-  const std::size_t start = events_.size() > keep ? events_.size() - keep : 0;
-  retained.reserve(events_.size() - start);
+Status EpochLog::rewrite(const std::vector<EpochEvent>& events) const {
   std::string payload;
-  for (std::size_t index = start; index < events_.size(); ++index) {
-    retained.push_back(events_[index]);
-    const std::string encoded = encode_epoch_event(events_[index]);
+  for (const EpochEvent& event : events) {
+    const std::string encoded = encode_epoch_event(event);
     if (encoded.size() > kMaxRecordBytes) {
       return Status::error(ErrorCode::BoundsExceeded, "epoch journal record exceeds the permitted size");
     }
@@ -166,7 +170,18 @@ Status EpochLog::compact() {
     payload += header;
     payload += encoded;
   }
-  const Status written = write_bytes_atomic(path_, payload);
+  return write_bytes_atomic(path_, payload);
+}
+
+Status EpochLog::compact() {
+  std::vector<EpochEvent> retained;
+  const std::size_t keep = capacity_ / 2 == 0 ? 1 : capacity_ / 2;
+  const std::size_t start = events_.size() > keep ? events_.size() - keep : 0;
+  retained.reserve(events_.size() - start);
+  for (std::size_t index = start; index < events_.size(); ++index) {
+    retained.push_back(events_[index]);
+  }
+  const Status written = rewrite(retained);
   if (!written.ok()) {
     return written;
   }

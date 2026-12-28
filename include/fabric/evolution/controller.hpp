@@ -33,6 +33,7 @@
 #include "fabric/evolution/handoff.hpp"
 #include "fabric/evolution/manifest.hpp"
 #include "fabric/evolution/node.hpp"
+#include "fabric/evolution/persistence.hpp"
 #include "fabric/evolution/transport.hpp"
 
 namespace fabric::evolution {
@@ -48,6 +49,9 @@ class NodeClient {
  public:
   NodeClient(EndpointRef endpoint, ServerOptions options);
   [[nodiscard]] Result<Json> call(const std::string& op, Json body) const;
+  // `answered` tells a refusal by the component from a request whose outcome is
+  // unknown because no response arrived.
+  [[nodiscard]] Result<Json> call(const std::string& op, Json body, bool& answered) const;
   [[nodiscard]] const EndpointRef& endpoint() const noexcept { return endpoint_; }
   [[nodiscard]] Result<NodeReport> report() const;
   [[nodiscard]] Result<ProtocolHello> hello() const;
@@ -148,6 +152,13 @@ class EvolutionController {
                                                Explanation& explanation);
   // Re-binds the handoff to the incarnations that are actually running and
   // revokes leases held by incarnations that a fresh boot has provably replaced.
+  [[nodiscard]] Status record_event(EpochEventKind kind, EpochNumber epoch, Generation generation,
+                                    Json payload);
+  [[nodiscard]] Status deliver_lease(const EndpointRef& endpoint, const AuthorityLease& lease);
+  [[nodiscard]] Status prepare_successor(Explanation& explanation);
+  [[nodiscard]] Status acknowledge_reported_fence(const NodeReport& report);
+  [[nodiscard]] Status release_replaced_holder(Explanation& explanation);
+  [[nodiscard]] Status roll_back(Explanation& explanation);
   [[nodiscard]] Status reconcile_incarnations(Explanation& explanation);
   [[nodiscard]] Status restart_handoff(const IncarnationId& predecessor,
                                        const IncarnationId& successor, HandoffPhase rewind_to,
@@ -193,6 +204,7 @@ class EvolutionController {
   std::string last_deferral_reason_;
   bool recovered_from_backup_ = false;
 
+  FileLock directory_lock_;
   std::unique_ptr<FabricServer> server_;
   std::uint16_t port_ = 0;
 };

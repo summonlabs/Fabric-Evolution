@@ -13,6 +13,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -21,6 +22,12 @@
 
 namespace fabric::evolution {
 namespace {
+
+#ifdef _WIN32
+using NativeSocket = SOCKET;
+#else
+using NativeSocket = int;
+#endif
 
 constexpr std::size_t kReceiveChunkBytes = 16U * 1024U;
 constexpr int kBacklogDefault = 64;
@@ -183,7 +190,8 @@ TcpConnection::TcpConnection(SocketHandle handle, FrameLimits limits, std::strin
 TcpConnection::~TcpConnection() { close(); }
 
 TcpConnection::TcpConnection(TcpConnection&& other) noexcept
-    : handle_(other.handle_), decoder_(other.decoder_), limits_(other.limits_), peer_(std::move(other.peer_)) {
+    : handle_(other.handle_), decoder_(other.decoder_), pending_(std::move(other.pending_)),
+      limits_(other.limits_), peer_(std::move(other.peer_)) {
   other.handle_ = kInvalidSocket;
 }
 
@@ -192,6 +200,7 @@ TcpConnection& TcpConnection::operator=(TcpConnection&& other) noexcept {
     close();
     handle_ = other.handle_;
     decoder_ = other.decoder_;
+    pending_ = std::move(other.pending_);
     limits_ = other.limits_;
     peer_ = std::move(other.peer_);
     other.handle_ = kInvalidSocket;
@@ -219,6 +228,11 @@ Status TcpConnection::send_frame(std::string_view payload, std::uint8_t flags) {
 Result<Frame> TcpConnection::receive_frame() {
   if (handle_ == kInvalidSocket) {
     return Status::error(ErrorCode::IoFailure, "connection is closed");
+  }
+  if (!pending_.empty()) {
+    Frame next = std::move(pending_.front());
+    pending_.pop_front();
+    return next;
   }
   std::vector<Frame> frames;
   std::string chunk;
@@ -250,7 +264,11 @@ Result<Frame> TcpConnection::receive_frame() {
       return fed;
     }
     if (!frames.empty()) {
-      return frames.front();
+      // A peer may send several frames at once; the others answer the next calls.
+      for (std::size_t index = 1; index < frames.size(); ++index) {
+        pending_.push_back(std::move(frames[index]));
+      }
+      return std::move(frames.front());
     }
   }
 }
@@ -287,6 +305,10 @@ TcpListener& TcpListener::operator=(TcpListener&& other) noexcept {
 
 void TcpListener::close() noexcept {
   if (handle_ != kInvalidSocket) {
+#ifndef _WIN32
+    // Closing a descriptor does not wake a thread blocked in accept() on it.
+    ::shutdown(static_cast<int>(handle_), SHUT_RDWR);
+#endif
     close_socket(handle_);
     handle_ = kInvalidSocket;
   }
@@ -340,18 +362,18 @@ Result<TcpListener> TcpListener::bind(const std::string& host, std::uint16_t por
 #else
     ::setsockopt(candidate, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 #endif
-    if (::bind(static_cast<decltype(candidate)>(candidate_handle), entry->ai_addr,
+    if (::bind(static_cast<NativeSocket>(candidate_handle), entry->ai_addr,
                static_cast<int>(entry->ai_addrlen)) != 0) {
       close_socket(candidate_handle);
       continue;
     }
-    if (::listen(static_cast<decltype(candidate)>(candidate_handle), static_cast<int>(backlog)) != 0) {
+    if (::listen(static_cast<NativeSocket>(candidate_handle), static_cast<int>(backlog)) != 0) {
       close_socket(candidate_handle);
       continue;
     }
     sockaddr_storage local{};
     socklen_t local_length = sizeof(local);
-    if (::getsockname(static_cast<decltype(candidate)>(candidate_handle),
+    if (::getsockname(static_cast<NativeSocket>(candidate_handle),
                       reinterpret_cast<sockaddr*>(&local), &local_length) != 0) {
       close_socket(candidate_handle);
       continue;
@@ -485,12 +507,19 @@ void FabricServer::stop() {
   if (accept_thread_.joinable()) {
     accept_thread_.join();
   }
+  std::deque<std::pair<TcpConnection, std::uint64_t>> unserved;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     queue_closed_ = true;
-    queue_.clear();
+    unserved.swap(queue_);
   }
   queue_ready_.notify_all();
+  // A connection leaves the registry before its handle is closed, so a handle
+  // the system has given to another socket is never shut down here.
+  for (const auto& entry : unserved) {
+    unregister_socket(entry.second);
+  }
+  unserved.clear();
   // Waking blocked readers before joining is what keeps shutdown free of
   // lock inversion: no worker can be waiting on a socket forever.
   shutdown_all_sockets();
@@ -518,16 +547,11 @@ void FabricServer::unregister_socket(std::uint64_t connection_id) {
 }
 
 void FabricServer::shutdown_all_sockets() {
-  std::vector<SocketHandle> handles;
-  {
-    std::lock_guard<std::mutex> lock(sockets_mutex_);
-    handles.reserve(live_sockets_.size());
-    for (const auto& entry : live_sockets_) {
-      handles.push_back(entry.second);
-    }
-  }
-  for (SocketHandle handle : handles) {
-    shutdown_socket(handle);
+  // Under the lock: a worker unregisters its socket before it closes it, so
+  // every handle seen here is still the one that was registered.
+  std::lock_guard<std::mutex> lock(sockets_mutex_);
+  for (const auto& entry : live_sockets_) {
+    shutdown_socket(entry.second);
   }
 }
 
@@ -619,7 +643,18 @@ void FabricServer::serve(TcpConnection connection, std::uint64_t connection_id) 
       break;  // modelled lost acknowledgement: the connection closes with no reply
     }
     const std::string payload = encode_rpc_response(response);
-    const Status sent = connection.send_frame(payload, static_cast<std::uint8_t>(FrameFlags::Response));
+    Status sent = connection.send_frame(payload, static_cast<std::uint8_t>(FrameFlags::Response));
+    if (sent.code() == ErrorCode::BoundsExceeded) {
+      // The answer does not fit a frame: the caller is told so instead of
+      // seeing a closed connection.
+      RpcResponse oversized;
+      oversized.id = response.id;
+      oversized.op = response.op;
+      oversized.status = Status::error(ErrorCode::BoundsExceeded,
+                                       "the response exceeds the permitted frame size: " + sent.message());
+      sent = connection.send_frame(encode_rpc_response(oversized),
+                                   static_cast<std::uint8_t>(FrameFlags::Response));
+    }
     if (!sent.ok()) {
       break;
     }
@@ -657,7 +692,7 @@ Result<RpcResponse> rpc_call(const std::string& host, std::uint16_t port, const 
       continue;
     }
 #endif
-    if (::connect(static_cast<decltype(candidate)>(candidate), entry->ai_addr,
+    if (::connect(candidate, entry->ai_addr,
                   static_cast<int>(entry->ai_addrlen)) == 0) {
       handle = static_cast<SocketHandle>(candidate);
       break;

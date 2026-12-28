@@ -78,9 +78,9 @@ Identity types appear in JSON as:
 | \`node.read_since\` | \`from_lsn\`, \`max_records\` | \`{records, lsn, oldest_lsn, truncated}\` |
 | \`node.apply_records\` | \`handoff\`, \`source\` binding, \`records\` | applies a contiguous batch; refused unless every record matches the prepared binding and is the next expected log position |
 | \`node.readiness\` | \`handoff\`, \`target_lsn\`, \`target_schema\` | \`{ready, reason, lsn, schema, digest}\` |
-| \`node.fence\` | \`handoff\`, \`fence_id\`, \`target\` | \`{acknowledged, idempotent, fence_id}\`; idempotent for the same fence id |
-| \`node.grant_authority\` | \`handoff\`, \`epoch\`, \`generation\`, \`token\`, \`mode\`, \`ttl_ms\` | installs a lease; refused for a retired component |
-| \`node.reattest\` | \`token\` | re-confirms a restored lease; refused when the token does not match or the lease expired |
+| \`node.fence\` | \`handoff\`, \`fence_id\`, \`target\`, optional \`epoch\` and \`generation\` of the fence | \`{acknowledged, idempotent, fence_id}\`; idempotent for the same fence id |
+| \`node.grant_authority\` | \`handoff\`, \`epoch\`, \`generation\`, \`token\`, \`mode\`, \`ttl_ms\`, optional \`target\` | installs a lease; refused for a retired component, for another incarnation, and when it is older than the lease or the fence the component has seen |
+| \`node.reattest\` | \`token\` | re-confirms a restored lease; refused when the token does not match, the lease expired or was fenced, or an earlier incarnation held it |
 | \`node.migrate\` | \`handoff\`, \`steps\` | applies declared migration steps and journals them |
 | \`node.retire\` | \`handoff\` | retires the component; terminal |
 | \`node.write\` | \`claim\`, \`key\`, \`value\` | commits durably and answers \`{lsn, epoch, generation, incarnation}\` |

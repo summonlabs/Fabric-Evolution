@@ -178,6 +178,11 @@ class ControlPlaneNode {
   [[nodiscard]] Status append_record_entry(const ReplicationRecord& record);
   [[nodiscard]] Status compact_records();
   [[nodiscard]] Status rewrite_records();
+  // Applies records and the document they lead to, or nothing of either.
+  [[nodiscard]] Status commit_records(StateDocument next, std::vector<ReplicationRecord> entries);
+  // True while this incarnation may mutate the shard under a live lease.
+  [[nodiscard]] bool owns_shard() const;
+  [[nodiscard]] Status refuse_as_successor(std::string_view op) const;
   [[nodiscard]] Status apply_write(const std::string& key, const std::string& value,
                                    EpochNumber epoch, Generation generation,
                                    const IncarnationId& origin);
@@ -202,12 +207,15 @@ class ControlPlaneNode {
   LogSequenceNumber lsn_;
   std::uint64_t operation_id_ = 0;
   std::vector<ReplicationRecord> records_;
+  bool records_stale_ = false;  // the log file holds records that were refused
   MigrationJournal journal_;
   std::optional<AuthorityLease> lease_;
   bool lease_confirmed_ = false;
   bool retired_marker_ = false;
 
   FenceId last_fence_id_;
+  EpochNumber fenced_epoch_;
+  Generation fenced_generation_;
   std::optional<SourceBinding> expected_source_;
   Digest recorded_snapshot_digest_;
   SnapshotId last_snapshot_id_;

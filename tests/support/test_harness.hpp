@@ -47,6 +47,8 @@ class Registry {
 
 struct RunOptions {
   std::string filter;
+  // Runs the one test with exactly this name.
+  std::string only;
   bool list_only = false;
   bool verbose = false;
   unsigned repeat = 1;

@@ -192,7 +192,12 @@ Result<CompatibilityDecision> compatibility_decision_from_json(const Json& value
   }
   decision.verdict = *verdict;
 
-  decision.rollback_permitted = json_bool_or(value, "rollback_permitted", false);
+  if (const Json* rollback = value.find("rollback_permitted"); rollback != nullptr && !rollback->is_null()) {
+    if (!rollback->is_bool()) {
+      return malformed("compatibility decision rollback_permitted must be true or false");
+    }
+    decision.rollback_permitted = *rollback->try_bool();
+  }
 
   auto operations = require_u64(value, "max_mixed_version_operations");
   if (!operations.ok()) {
@@ -242,6 +247,11 @@ Result<CompatibilityDecision> compatibility_decision_from_json(const Json& value
 
   decision.decided_at = EpochNumber::from_value(json_u64_or(value, "decided_at", 1));
 
+  if (const Json* declared = value.find("evidence_digest");
+      declared != nullptr && !declared->is_null() && !declared->is_string()) {
+    // Read as absent, the decision would be sealed here instead of verified.
+    return malformed("compatibility decision evidence_digest must be a string");
+  }
   const auto digest_text = json_string(value, "evidence_digest");
   if (digest_text.has_value()) {
     auto digest = Digest::from_hex(*digest_text);
